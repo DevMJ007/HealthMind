@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "144033391927",
+    "project_id": "healthmind-ai-b45e9",
+    "storage_bucket": "healthmind-ai-b45e9.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:144033391927:android:1b2f1d34955741224726b2",
+        "android_client_info": {
+          "package_name": "com.aistudio.healthmind.vzkxqy"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "144033391927-64b2du848h7tqdua5p8ajulkci4etbd7.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.healthmind.vzkxqy",
+            "certificate_hash": "dd30f70c25c842b52c4aff15e67b91f90d4263fd"
+          }
+        },
+        {
+          "client_id": "144033391927-r6ma566jfnejcps7hd5r3siqs9rd1qqm.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCJMYCsyPKukwrd7W8gqa7zEYC76qFbCzY"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "144033391927-r6ma566jfnejcps7hd5r3siqs9rd1qqm.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

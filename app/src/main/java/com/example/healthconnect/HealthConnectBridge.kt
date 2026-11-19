@@ -1,0 +1,538 @@
+package com.example.healthconnect
+
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.net.Uri
+import android.os.Build
+import android.util.Log
+import androidx.health.connect.client.HealthConnectClient
+import androidx.health.connect.client.permission.HealthPermission
+import androidx.health.connect.client.records.*
+import androidx.health.connect.client.request.ReadRecordsRequest
+import androidx.health.connect.client.time.TimeRangeFilter
+import com.example.domain.model.DataSource
+import com.example.domain.model.HealthMetricType
+import com.example.domain.model.HealthRecord
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.temporal.ChronoUnit
+import java.util.UUID
+
+enum class OnboardingStep {
+    WELCOME,
+    HEALTH_CONNECT,
+    NOTIFICATIONS,
+    LOCATION,
+    FINISHED
+}
+
+enum class PermissionStepStatus {
+    GRANTED,
+    NOT_GRANTED,
+    UNAVAILABLE,
+    SKIPPED
+}
+
+enum class HealthConnectAvailability {
+    AVAILABLE,
+    NOT_INSTALLED,
+    NOT_SUPPORTED
+}
+
+enum class HealthConnectConnectionState {
+    NOT_CONNECTED,
+    CONNECTING,
+    CONNECTED,
+    PERMISSIONS_DENIED,
+    DISCONNECTED
+}
+
+class HealthConnectBridge(private val context: Context) {
+
+    companion object {
+        private const val TAG = "HealthConnectBridge"
+
+        /** Record types the app actually reads — do not request unused permissions. */
+        val DEFAULT_SYNC_CATEGORIES: Set<HealthMetricType> = setOf(
+            HealthMetricType.STEPS,
+            HealthMetricType.SLEEP,
+            HealthMetricType.HEART_RATE,
+            HealthMetricType.WEIGHT,
+            HealthMetricType.BLOOD_PRESSURE,
+            HealthMetricType.BLOOD_GLUCOSE,
+            HealthMetricType.SPO2
+        )
+    }
+
+    private val prefs: SharedPreferences =
+        context.getSharedPreferences("healthmind_healthconnect_prefs", Context.MODE_PRIVATE)
+
+    private val _connectionState = MutableStateFlow(HealthConnectConnectionState.NOT_CONNECTED)
+    val connectionState: StateFlow<HealthConnectConnectionState> = _connectionState.asStateFlow()
+
+    private val _grantedPermissions = MutableStateFlow<Set<HealthMetricType>>(emptySet())
+    val grantedPermissions: StateFlow<Set<HealthMetricType>> = _grantedPermissions.asStateFlow()
+
+    private val _lastSyncTimestamp = MutableStateFlow<Long?>(null)
+    val lastSyncTimestamp: StateFlow<Long?> = _lastSyncTimestamp.asStateFlow()
+
+    private val _lastSuccessfulSyncTimestamp = MutableStateFlow<Long?>(null)
+    val lastSuccessfulSyncTimestamp: StateFlow<Long?> = _lastSuccessfulSyncTimestamp.asStateFlow()
+
+    private val _onboardingStep = MutableStateFlow(OnboardingStep.WELCOME)
+    val onboardingStep: StateFlow<OnboardingStep> = _onboardingStep.asStateFlow()
+
+    private val _stepStatuses = MutableStateFlow<Map<OnboardingStep, PermissionStepStatus>>(emptyMap())
+    val stepStatuses: StateFlow<Map<OnboardingStep, PermissionStepStatus>> = _stepStatuses.asStateFlow()
+
+    val healthConnectClient: HealthConnectClient? by lazy {
+        try {
+            if (checkAvailability() == HealthConnectAvailability.AVAILABLE) {
+                HealthConnectClient.getOrCreate(context)
+            } else {
+                null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "HealthConnectClient init skipped: ${e.message}")
+            null
+        }
+    }
+
+    init {
+        val lastSuccess = prefs.getLong("last_successful_sync_time", 0L)
+        if (lastSuccess > 0L) {
+            _lastSuccessfulSyncTimestamp.value = lastSuccess
+            _lastSyncTimestamp.value = prefs.getLong("last_sync_attempt_time", lastSuccess)
+        }
+        val savedStep = prefs.getString("onboarding_step", OnboardingStep.WELCOME.name)
+        _onboardingStep.value = runCatching { OnboardingStep.valueOf(savedStep ?: OnboardingStep.WELCOME.name) }
+            .getOrDefault(OnboardingStep.WELCOME)
+
+        val savedStatuses = prefs.getStringSet("onboarding_step_statuses", emptySet()) ?: emptySet()
+        _stepStatuses.value = savedStatuses.mapNotNull { entry ->
+            val parts = entry.split(":")
+            if (parts.size == 2) {
+                runCatching {
+                    OnboardingStep.valueOf(parts[0]) to PermissionStepStatus.valueOf(parts[1])
+                }.getOrNull()
+            } else null
+        }.toMap()
+    }
+
+    fun checkAvailability(): HealthConnectAvailability {
+        val sdkStatus = HealthConnectClient.getSdkStatus(context)
+        return when (sdkStatus) {
+            HealthConnectClient.SDK_AVAILABLE -> HealthConnectAvailability.AVAILABLE
+            HealthConnectClient.SDK_UNAVAILABLE_PROVIDER_UPDATE_REQUIRED -> HealthConnectAvailability.NOT_INSTALLED
+            HealthConnectClient.SDK_UNAVAILABLE -> {
+                if (Build.VERSION.SDK_INT >= 34) HealthConnectAvailability.AVAILABLE
+                else HealthConnectAvailability.NOT_SUPPORTED
+            }
+            else -> HealthConnectAvailability.NOT_SUPPORTED
+        }
+    }
+
+    fun getAvailabilityState(): String = when (checkAvailability()) {
+        HealthConnectAvailability.AVAILABLE -> "Available"
+        HealthConnectAvailability.NOT_INSTALLED -> "Not installed"
+        HealthConnectAvailability.NOT_SUPPORTED -> "Not supported"
+    }
+
+    fun createDownloadIntent(): Intent {
+        val playStoreUri = Uri.parse(
+            "market://details?id=com.google.android.apps.healthdata&url=healthconnect%3A%2F%2Fonboarding"
+        )
+        val webFallbackUri = Uri.parse("https://play.google.com/store/apps/details?id=com.google.android.apps.healthdata")
+        val intent = Intent(Intent.ACTION_VIEW, playStoreUri).apply {
+            setPackage("com.android.vending")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (intent.resolveActivity(context.packageManager) != null) {
+            intent
+        } else {
+            Intent(Intent.ACTION_VIEW, webFallbackUri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+    }
+
+    fun getRequiredHealthPermissions(types: Set<HealthMetricType>): Set<String> {
+        val permissions = mutableSetOf<String>()
+        for (type in types) {
+            when (type) {
+                HealthMetricType.STEPS -> permissions.add(HealthPermission.getReadPermission(StepsRecord::class))
+                HealthMetricType.HEART_RATE -> permissions.add(HealthPermission.getReadPermission(HeartRateRecord::class))
+                HealthMetricType.SLEEP -> permissions.add(HealthPermission.getReadPermission(SleepSessionRecord::class))
+                HealthMetricType.WEIGHT -> permissions.add(HealthPermission.getReadPermission(WeightRecord::class))
+                HealthMetricType.BLOOD_PRESSURE -> permissions.add(HealthPermission.getReadPermission(BloodPressureRecord::class))
+                HealthMetricType.BLOOD_GLUCOSE -> permissions.add(HealthPermission.getReadPermission(BloodGlucoseRecord::class))
+                HealthMetricType.SPO2 -> permissions.add(HealthPermission.getReadPermission(OxygenSaturationRecord::class))
+                else -> {}
+            }
+        }
+        return permissions
+    }
+
+    fun categoriesFromGrantedPermissions(granted: Set<String>): Set<HealthMetricType> {
+        val mapped = mutableSetOf<HealthMetricType>()
+        for (type in DEFAULT_SYNC_CATEGORIES) {
+            val required = getRequiredHealthPermissions(setOf(type))
+            if (required.isNotEmpty() && granted.containsAll(required)) {
+                mapped.add(type)
+            }
+        }
+        return mapped
+    }
+
+    suspend fun refreshGrantedPermissionsFromPlatform(): Set<HealthMetricType> = withContext(Dispatchers.IO) {
+        val client = healthConnectClient
+        if (client == null) {
+            _connectionState.value = HealthConnectConnectionState.NOT_CONNECTED
+            return@withContext emptySet()
+        }
+        return@withContext try {
+            val grantedStrings = client.permissionController.getGrantedPermissions()
+            val categories = categoriesFromGrantedPermissions(grantedStrings)
+            applyGrantedCategories(categories, persist = true)
+            categories
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not read granted permissions: ${e.message}")
+            emptySet()
+        }
+    }
+
+    private fun applyGrantedCategories(categories: Set<HealthMetricType>, persist: Boolean) {
+        _grantedPermissions.value = categories
+        _connectionState.value = when {
+            categories.isEmpty() -> HealthConnectConnectionState.PERMISSIONS_DENIED
+            else -> HealthConnectConnectionState.CONNECTED
+        }
+        if (persist) {
+            prefs.edit()
+                .putBoolean("is_connected", categories.isNotEmpty())
+                .putStringSet("granted_categories", categories.map { it.name }.toSet())
+                .apply()
+        }
+    }
+
+    /**
+     * Called after the Health Connect permission sheet returns.
+     */
+    suspend fun onPermissionsResult(grantedPermissionStrings: Set<String>): Set<HealthMetricType> {
+        val categories = categoriesFromGrantedPermissions(grantedPermissionStrings)
+        applyGrantedCategories(categories, persist = true)
+        return categories
+    }
+
+    /** Legacy name used by setup dialog — forwards to permission refresh + categories. */
+    fun authorizeCategories(categories: Set<HealthMetricType>) {
+        applyGrantedCategories(categories, persist = true)
+    }
+
+    suspend fun synchronizeHealthRecords(): HealthSyncResult = withContext(Dispatchers.IO) {
+        val attemptTime = System.currentTimeMillis()
+        prefs.edit().putLong("last_sync_attempt_time", attemptTime).apply()
+        _lastSyncTimestamp.value = attemptTime
+
+        when (checkAvailability()) {
+            HealthConnectAvailability.NOT_INSTALLED -> {
+                return@withContext HealthSyncResult(
+                    outcome = HealthSyncOutcome.UNAVAILABLE,
+                    message = "Health Connect is not installed. Install it from the Play Store, then try again.",
+                    lastAttemptTime = attemptTime
+                )
+            }
+            HealthConnectAvailability.NOT_SUPPORTED -> {
+                return@withContext HealthSyncResult(
+                    outcome = HealthSyncOutcome.UNAVAILABLE,
+                    message = "Health Connect is not supported on this device.",
+                    lastAttemptTime = attemptTime
+                )
+            }
+            HealthConnectAvailability.AVAILABLE -> { /* continue */ }
+        }
+
+        val client = healthConnectClient
+            ?: return@withContext HealthSyncResult(
+                outcome = HealthSyncOutcome.UNAVAILABLE,
+                message = "Could not open Health Connect on this device.",
+                lastAttemptTime = attemptTime
+            )
+
+        _connectionState.value = HealthConnectConnectionState.CONNECTING
+
+        val grantedCategories = refreshGrantedPermissionsFromPlatform()
+        if (grantedCategories.isEmpty()) {
+            _connectionState.value = HealthConnectConnectionState.PERMISSIONS_DENIED
+            return@withContext HealthSyncResult(
+                outcome = HealthSyncOutcome.PERMISSION_REQUIRED,
+                message = "Health Connect permission is required to read your records.",
+                lastAttemptTime = attemptTime
+            )
+        }
+
+        val records = mutableListOf<HealthRecord>()
+        try {
+            val zone = ZoneId.systemDefault()
+            val endTime = Instant.now()
+            val startTime = endTime.minus(30, ChronoUnit.DAYS)
+            val timeFilter = TimeRangeFilter.between(startTime, endTime)
+
+            if (grantedCategories.contains(HealthMetricType.STEPS)) {
+                readSteps(client, timeFilter, records)
+            }
+            if (grantedCategories.contains(HealthMetricType.HEART_RATE)) {
+                readHeartRate(client, timeFilter, records)
+            }
+            if (grantedCategories.contains(HealthMetricType.SLEEP)) {
+                readSleep(client, timeFilter, records)
+            }
+            if (grantedCategories.contains(HealthMetricType.WEIGHT)) {
+                readWeight(client, timeFilter, records)
+            }
+            if (grantedCategories.contains(HealthMetricType.BLOOD_PRESSURE)) {
+                readBloodPressure(client, timeFilter, records)
+            }
+
+            val successTime = System.currentTimeMillis()
+            _lastSuccessfulSyncTimestamp.value = successTime
+            _lastSyncTimestamp.value = successTime
+            prefs.edit()
+                .putLong("last_successful_sync_time", successTime)
+                .putLong("last_sync_attempt_time", successTime)
+                .apply()
+            _connectionState.value = HealthConnectConnectionState.CONNECTED
+
+            val outcome = if (records.isEmpty()) HealthSyncOutcome.NO_RECORDS else HealthSyncOutcome.SUCCESS
+            val message = when (outcome) {
+                HealthSyncOutcome.NO_RECORDS ->
+                    "No Health Connect records found for the last 30 days. Connect a fitness app that writes to Health Connect."
+                HealthSyncOutcome.SUCCESS ->
+                    "Synced ${records.size} record(s) from Health Connect."
+                else -> ""
+            }
+
+            HealthSyncResult(
+                outcome = outcome,
+                records = records,
+                message = message,
+                lastSuccessfulSyncTime = successTime,
+                lastAttemptTime = attemptTime
+            )
+        } catch (e: SecurityException) {
+            _connectionState.value = HealthConnectConnectionState.PERMISSIONS_DENIED
+            HealthSyncResult(
+                outcome = HealthSyncOutcome.PERMISSION_REQUIRED,
+                message = "Health Connect permission was revoked. Grant access again in Settings.",
+                lastAttemptTime = attemptTime
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Sync failed: ${e.message}")
+            _connectionState.value = HealthConnectConnectionState.CONNECTED
+            HealthSyncResult(
+                outcome = HealthSyncOutcome.FAILED,
+                message = "Sync failed. Check your connection and try again.",
+                lastAttemptTime = attemptTime,
+                lastSuccessfulSyncTime = _lastSuccessfulSyncTimestamp.value
+            )
+        }
+    }
+
+    /** @deprecated Use [synchronizeHealthRecords] — kept for callers being migrated. */
+    suspend fun fetchHealthConnectRecords(): List<HealthRecord> {
+        return synchronizeHealthRecords().records
+    }
+
+    suspend fun fetchTodayStepsFromHealthConnect(): Long = withContext(Dispatchers.IO) {
+        val client = healthConnectClient ?: return@withContext 0L
+        val granted = refreshGrantedPermissionsFromPlatform()
+        if (!granted.contains(HealthMetricType.STEPS)) return@withContext 0L
+
+        val zone = ZoneId.systemDefault()
+        val startOfDay = ZonedDateTime.now(zone).truncatedTo(ChronoUnit.DAYS).toInstant()
+        val end = Instant.now()
+        val timeFilter = TimeRangeFilter.between(startOfDay, end)
+        val records = mutableListOf<HealthRecord>()
+        try {
+            readSteps(client, timeFilter, records)
+        } catch (e: Exception) {
+            Log.w(TAG, "Today's steps read failed: ${e.message}")
+        }
+        records.sumOf { it.value.toLong() }
+    }
+
+    private suspend fun readSteps(
+        client: HealthConnectClient,
+        timeFilter: TimeRangeFilter,
+        out: MutableList<HealthRecord>
+    ) {
+        val response = client.readRecords(
+            ReadRecordsRequest(recordType = StepsRecord::class, timeRangeFilter = timeFilter)
+        )
+        for (record in response.records) {
+            out.add(
+                HealthRecord(
+                    id = "hc_step_${record.metadata.id.ifEmpty { UUID.randomUUID().toString() }}",
+                    type = HealthMetricType.STEPS,
+                    value = record.count.toDouble(),
+                    unit = "steps",
+                    timestamp = record.startTime.toEpochMilli(),
+                    source = DataSource.HEALTH_CONNECT,
+                    note = "Health Connect steps"
+                )
+            )
+        }
+    }
+
+    private suspend fun readHeartRate(
+        client: HealthConnectClient,
+        timeFilter: TimeRangeFilter,
+        out: MutableList<HealthRecord>
+    ) {
+        val response = client.readRecords(
+            ReadRecordsRequest(recordType = HeartRateRecord::class, timeRangeFilter = timeFilter)
+        )
+        for (record in response.records) {
+            val bpm = record.samples.firstOrNull()?.beatsPerMinute?.toDouble() ?: continue
+            out.add(
+                HealthRecord(
+                    id = "hc_hr_${record.metadata.id.ifEmpty { UUID.randomUUID().toString() }}",
+                    type = HealthMetricType.HEART_RATE,
+                    value = bpm,
+                    unit = "bpm",
+                    timestamp = record.startTime.toEpochMilli(),
+                    source = DataSource.HEALTH_CONNECT,
+                    note = "Health Connect pulse"
+                )
+            )
+        }
+    }
+
+    private suspend fun readSleep(
+        client: HealthConnectClient,
+        timeFilter: TimeRangeFilter,
+        out: MutableList<HealthRecord>
+    ) {
+        val response = client.readRecords(
+            ReadRecordsRequest(recordType = SleepSessionRecord::class, timeRangeFilter = timeFilter)
+        )
+        for (record in response.records) {
+            val durationMinutes = ChronoUnit.MINUTES.between(record.startTime, record.endTime)
+            out.add(
+                HealthRecord(
+                    id = "hc_sleep_${record.metadata.id.ifEmpty { UUID.randomUUID().toString() }}",
+                    type = HealthMetricType.SLEEP,
+                    value = durationMinutes / 60.0,
+                    unit = "hrs",
+                    timestamp = record.startTime.toEpochMilli(),
+                    source = DataSource.HEALTH_CONNECT,
+                    note = record.title ?: "Sleep session"
+                )
+            )
+        }
+    }
+
+    private suspend fun readWeight(
+        client: HealthConnectClient,
+        timeFilter: TimeRangeFilter,
+        out: MutableList<HealthRecord>
+    ) {
+        val response = client.readRecords(
+            ReadRecordsRequest(recordType = WeightRecord::class, timeRangeFilter = timeFilter)
+        )
+        for (record in response.records) {
+            out.add(
+                HealthRecord(
+                    id = "hc_weight_${record.metadata.id.ifEmpty { UUID.randomUUID().toString() }}",
+                    type = HealthMetricType.WEIGHT,
+                    value = record.weight.inKilograms,
+                    unit = "kg",
+                    timestamp = record.time.toEpochMilli(),
+                    source = DataSource.HEALTH_CONNECT,
+                    note = "Body measurement"
+                )
+            )
+        }
+    }
+
+    private suspend fun readBloodPressure(
+        client: HealthConnectClient,
+        timeFilter: TimeRangeFilter,
+        out: MutableList<HealthRecord>
+    ) {
+        val response = client.readRecords(
+            ReadRecordsRequest(recordType = BloodPressureRecord::class, timeRangeFilter = timeFilter)
+        )
+        for (record in response.records) {
+            out.add(
+                HealthRecord(
+                    id = "hc_bp_${record.metadata.id.ifEmpty { UUID.randomUUID().toString() }}",
+                    type = HealthMetricType.BLOOD_PRESSURE,
+                    value = record.systolic.inMillimetersOfMercury,
+                    secondaryValue = record.diastolic.inMillimetersOfMercury,
+                    unit = "mmHg",
+                    timestamp = record.time.toEpochMilli(),
+                    source = DataSource.HEALTH_CONNECT
+                )
+            )
+        }
+    }
+
+    fun hasCompletedOnboarding(): Boolean = prefs.getBoolean("has_completed_onboarding", false)
+
+    fun setOnboardingStep(step: OnboardingStep) {
+        _onboardingStep.value = step
+        prefs.edit().putString("onboarding_step", step.name).apply()
+    }
+
+    fun recordStepStatus(step: OnboardingStep, status: PermissionStepStatus) {
+        val updated = _stepStatuses.value.toMutableMap()
+        updated[step] = status
+        _stepStatuses.value = updated
+        val serialized = updated.map { "${it.key.name}:${it.value.name}" }.toSet()
+        prefs.edit().putStringSet("onboarding_step_statuses", serialized).apply()
+    }
+
+    fun advanceOnboardingStep() {
+        val next = when (_onboardingStep.value) {
+            OnboardingStep.WELCOME -> OnboardingStep.HEALTH_CONNECT
+            OnboardingStep.HEALTH_CONNECT -> OnboardingStep.NOTIFICATIONS
+            OnboardingStep.NOTIFICATIONS -> OnboardingStep.LOCATION
+            OnboardingStep.LOCATION -> OnboardingStep.FINISHED
+            OnboardingStep.FINISHED -> OnboardingStep.FINISHED
+        }
+        setOnboardingStep(next)
+    }
+
+    fun completeOnboarding() {
+        prefs.edit().putBoolean("has_completed_onboarding", true).apply()
+        setOnboardingStep(OnboardingStep.FINISHED)
+    }
+
+    fun disconnect() {
+        _connectionState.value = HealthConnectConnectionState.DISCONNECTED
+        _grantedPermissions.value = emptySet()
+        _lastSyncTimestamp.value = null
+        prefs.edit()
+            .putBoolean("is_connected", false)
+            .remove("granted_categories")
+            .apply()
+    }
+
+    fun recordSyncCompleted(recordCount: Int) {
+        val now = System.currentTimeMillis()
+        if (recordCount > 0) {
+            _lastSuccessfulSyncTimestamp.value = now
+            prefs.edit().putLong("last_successful_sync_time", now).apply()
+        }
+        _lastSyncTimestamp.value = now
+        prefs.edit().putLong("last_sync_attempt_time", now).apply()
+    }
+}

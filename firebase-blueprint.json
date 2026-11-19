@@ -1,0 +1,91 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User profile and synchronization settings",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "displayName": { "type": "string" },
+        "email": { "type": "string" },
+        "photoUrl": { "type": "string" },
+        "lastSyncTime": { "type": "number" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["uid", "email"]
+    },
+    "HealthRecord": {
+      "title": "HealthRecord",
+      "description": "Individual health measurement from Google Health Connect or manual entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "type": { "type": "string" },
+        "value": { "type": "number" },
+        "secondaryValue": { "type": "number" },
+        "unit": { "type": "string" },
+        "timestamp": { "type": "number" },
+        "source": { "type": "string" },
+        "note": { "type": "string" }
+      },
+      "required": ["id", "userId", "type", "value", "unit", "timestamp", "source"]
+    },
+    "EmergencyContact": {
+      "title": "EmergencyContact",
+      "description": "Trusted emergency contact for SOS live location broadcasting",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "phone": { "type": "string" },
+        "relationship": { "type": "string" },
+        "isPrimary": { "type": "boolean" }
+      },
+      "required": ["id", "userId", "name", "phone"]
+    },
+    "SosSession": {
+      "title": "SosSession",
+      "description": "Live emergency SOS tracking session with real-time GPS streaming",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string" },
+        "userId": { "type": "string" },
+        "userName": { "type": "string" },
+        "startTime": { "type": "number" },
+        "lastUpdated": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "currentLatitude": { "type": "number" },
+        "currentLongitude": { "type": "number" },
+        "accuracy": { "type": "number" },
+        "batteryLevel": { "type": "number" },
+        "networkStatus": { "type": "string" },
+        "contactsNotified": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "trackingToken": { "type": "string" }
+      },
+      "required": ["sessionId", "userId", "startTime", "isActive", "currentLatitude", "currentLongitude"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "UserProfile",
+      "description": "User profile document"
+    },
+    "/users/{userId}/health_records/{recordId}": {
+      "schema": "HealthRecord",
+      "description": "User health records synced with Health Connect"
+    },
+    "/users/{userId}/emergency_contacts/{contactId}": {
+      "schema": "EmergencyContact",
+      "description": "User designated emergency contacts"
+    },
+    "/sos_sessions/{sessionId}": {
+      "schema": "SosSession",
+      "description": "Public-viewable emergency SOS live GPS streaming sessions"
+    }
+  }
+}

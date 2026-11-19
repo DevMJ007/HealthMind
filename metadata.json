@@ -1,0 +1,7 @@
+{
+  "name": "HealthMind AI",
+  "description": "GenAI-Powered Personalized Health Monitoring, Health Intelligence and Emergency Assistance Platform",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
+

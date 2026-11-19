@@ -1,0 +1,496 @@
+package com.example.ui.screens
+
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.auth.AuthState
+import com.example.domain.model.EmergencyContact
+import com.example.sos.SosActivationState
+import com.example.ui.HealthMindViewModel
+import com.example.ui.theme.*
+import kotlinx.coroutines.delay
+import java.util.Locale
+
+@Composable
+fun EmergencySosScreen(
+    viewModel: HealthMindViewModel,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val uiState by viewModel.uiState.collectAsState()
+    val sosState by viewModel.sosManager.activationState.collectAsState()
+    val currentSession by viewModel.sosManager.currentSession.collectAsState()
+    val locationHistory by viewModel.sosManager.locationHistory.collectAsState()
+    val locationStatus by viewModel.sosManager.locationStatusMessage.collectAsState()
+
+    var elapsedSeconds by remember { mutableStateOf(0) }
+
+    LaunchedEffect(sosState, currentSession) {
+        if (sosState == SosActivationState.ACTIVE) {
+            val startedAt = currentSession?.startTime ?: System.currentTimeMillis()
+            while (true) {
+                elapsedSeconds = ((System.currentTimeMillis() - startedAt) / 1000L).toInt().coerceAtLeast(0)
+                delay(1000L)
+            }
+        } else {
+            elapsedSeconds = 0
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(WarmBackground)
+    ) {
+        // Header
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextPrimary)
+            }
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = "Emergency SOS",
+                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                color = TextPrimary
+            )
+        }
+
+        if (sosState == SosActivationState.ACTIVE) {
+            ActiveSosView(
+                elapsedSeconds = elapsedSeconds,
+                contactCount = currentSession?.contactsNotified?.size ?: uiState.contacts.size,
+                latitude = currentSession?.currentLatitude,
+                longitude = currentSession?.currentLongitude,
+                accuracyMeters = locationHistory.lastOrNull()?.accuracy,
+                locationUpdates = locationHistory.size,
+                onStop = { viewModel.setStopSosConfirmOpen(true) }
+            )
+        } else {
+            SosReadyView(
+                contacts = uiState.contacts,
+                locationStatus = locationStatus,
+                latitude = locationHistory.lastOrNull()?.latitude,
+                longitude = locationHistory.lastOrNull()?.longitude,
+                accuracyMeters = locationHistory.lastOrNull()?.accuracy,
+                onSendSos = { selectedContacts ->
+                    val userName = (viewModel.authManager.authState.value as? AuthState.Authenticated)?.user?.displayName ?: "User"
+                    viewModel.sosManager.activateSos(selectedContacts, userName)
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun SosReadyView(
+    contacts: List<EmergencyContact>,
+    locationStatus: String?,
+    latitude: Double?,
+    longitude: Double?,
+    accuracyMeters: Float?,
+    onSendSos: (List<EmergencyContact>) -> Unit
+) {
+    var selectedContactIds by remember(contacts) {
+        mutableStateOf(contacts.map { it.id }.toSet())
+    }
+    val hasFix = latitude != null && longitude != null
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        // GPS status area (real location status, never a fake map)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(230.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(Color(0xFFFDE8E5)),
+            contentAlignment = Alignment.Center
+        ) {
+            if (hasFix) {
+                // Concentric radar rings around real acquired position
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val center = Offset(size.width / 2, size.height / 2)
+                    drawCircle(color = HealthDanger.copy(alpha = 0.08f), radius = 100.dp.toPx(), center = center)
+                    drawCircle(color = HealthDanger.copy(alpha = 0.15f), radius = 65.dp.toPx(), center = center)
+                    drawCircle(color = HealthDanger.copy(alpha = 0.25f), radius = 35.dp.toPx(), center = center)
+                }
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(CircleShape)
+                        .background(HealthDanger),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.LocationOn,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = String.format(Locale.US, "%.5f, %.5f", latitude, longitude),
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = accuracyMeters?.let { "GPS accuracy ±${it.toInt()} m" } ?: "GPS fix acquired",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary
+                    )
+                }
+            } else {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(24.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.LocationOff,
+                        contentDescription = null,
+                        tint = HealthDanger,
+                        modifier = Modifier.size(40.dp)
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = locationStatus ?: "Acquiring GPS location…",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = TextPrimary,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Your live location will be attached to the SOS once a GPS fix is available.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(20.dp))
+
+        Text(
+            text = "Your live location will be shared with:",
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+            color = TextPrimary,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        if (contacts.isEmpty()) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = WarmSurface),
+                shape = RoundedCornerShape(16.dp),
+                border = CardDefaults.outlinedCardBorder().copy(brush = Brush.linearGradient(listOf(WarmBorder, WarmBorder))),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = "No emergency contacts added yet.",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = TextPrimary
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Add contacts in your Profile so the SOS alert can reach someone. You can still send an SOS without contacts — it will share your live location link.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(contacts) { contact ->
+                    val isChecked = selectedContactIds.contains(contact.id)
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = WarmSurface),
+                        shape = RoundedCornerShape(16.dp),
+                        border = CardDefaults.outlinedCardBorder().copy(brush = Brush.linearGradient(listOf(WarmBorder, WarmBorder))),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                selectedContactIds = if (isChecked) {
+                                    selectedContactIds - contact.id
+                                } else {
+                                    selectedContactIds + contact.id
+                                }
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .clip(CircleShape)
+                                    .background(PrimaryLight.copy(alpha = 0.35f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = contact.name.take(1),
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = PrimaryTerracotta
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = contact.name,
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = TextPrimary
+                                )
+                                Text(
+                                    text = contact.phone,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                            }
+                            Checkbox(
+                                checked = isChecked,
+                                onCheckedChange = { checked ->
+                                    selectedContactIds = if (checked) selectedContactIds + contact.id else selectedContactIds - contact.id
+                                },
+                                colors = CheckboxDefaults.colors(checkedColor = HealthDanger)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Button(
+            onClick = {
+                val selected = contacts.filter { selectedContactIds.contains(it.id) }
+                onSendSos(selected)
+            },
+            colors = ButtonDefaults.buttonColors(containerColor = HealthDanger),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp)
+                .testTag("send_sos_action_btn")
+        ) {
+            Icon(Icons.Default.Sos, contentDescription = null, tint = Color.White, modifier = Modifier.size(24.dp))
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "Send SOS  •  Share Live Location",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = Color.White
+            )
+        }
+    }
+}
+
+@Composable
+private fun ActiveSosView(
+    elapsedSeconds: Int,
+    contactCount: Int,
+    latitude: Double?,
+    longitude: Double?,
+    accuracyMeters: Float?,
+    locationUpdates: Int,
+    onStop: () -> Unit
+) {
+    val infiniteTransition = rememberInfiniteTransition(label = "pulse")
+    val pulseScale by infiniteTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.15f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1200, easing = EaseInOutQuad),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pulse"
+    )
+
+    val hours = elapsedSeconds / 3600
+    val minutes = (elapsedSeconds % 3600) / 60
+    val seconds = elapsedSeconds % 60
+    val timerStr = String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                text = "SOS Active",
+                style = MaterialTheme.typography.headlineMedium.copy(
+                    fontWeight = FontWeight.Bold,
+                    color = HealthDanger
+                )
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Live GPS tracking is active on this device",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary
+            )
+        }
+
+        // Pulsating Center SOS Circle
+        Box(
+            modifier = Modifier
+                .size(200.dp)
+                .scale(pulseScale)
+                .clip(CircleShape)
+                .background(HealthDanger.copy(alpha = 0.15f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(130.dp)
+                    .clip(CircleShape)
+                    .background(HealthDanger),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "SOS",
+                    style = MaterialTheme.typography.displaySmall.copy(
+                        fontWeight = FontWeight.Black,
+                        color = Color.White
+                    )
+                )
+            }
+        }
+
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                text = timerStr,
+                style = MaterialTheme.typography.headlineLarge.copy(
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 32.sp
+                ),
+                color = TextPrimary
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = if (contactCount > 0)
+                    "Emergency SMS prepared for $contactCount contact(s) — open the messaging app and send to notify them"
+                else
+                    "No contacts selected — add emergency contacts in Profile",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Real GPS telemetry (honest "acquiring" state when no fix yet)
+            Surface(
+                color = WarmSurfaceVariant,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    if (latitude != null && longitude != null) {
+                        Text(
+                            text = String.format(Locale.US, "%.5f, %.5f", latitude, longitude),
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = TextPrimary
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = buildString {
+                                append(accuracyMeters?.let { "±${it.toInt()} m" } ?: "GPS fix pending")
+                                append(" • $locationUpdates updates")
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+                    } else {
+                        Text(
+                            text = "Acquiring GPS location…",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = HealthWarning
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(30.dp))
+
+            Button(
+                onClick = onStop,
+                colors = ButtonDefaults.buttonColors(containerColor = WarmSurfaceVariant),
+                shape = RoundedCornerShape(16.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, WarmBorder),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .testTag("stop_sharing_btn")
+            ) {
+                Text(
+                    text = "Stop Sharing",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = PrimaryTerracotta
+                )
+            }
+        }
+    }
+}
