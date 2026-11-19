@@ -68,11 +68,15 @@ fun HealthMindApp(
     val uiState by viewModel.uiState.collectAsState()
     val authState by viewModel.authManager.authState.collectAsState()
     val healthConnectState by viewModel.healthConnectBridge.connectionState.collectAsState()
+    val hasCompletedOnboarding by viewModel.healthConnectBridge.hasCompletedOnboardingFlow.collectAsState()
     val sosState by viewModel.sosManager.activationState.collectAsState()
     val countdownRemaining by viewModel.sosManager.countdownRemaining.collectAsState()
     val activeSession by viewModel.sosManager.currentSession.collectAsState()
 
     var isSplashShowing by remember { mutableStateOf(true) }
+    var currentScreen by remember { mutableStateOf(AppScreen.HOME) }
+    var activeCategoryDetail by remember { mutableStateOf<String?>(null) }
+    var aiInitialPrompt by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         delay(750L)
@@ -89,7 +93,7 @@ fun HealthMindApp(
         return
     }
 
-    if (!viewModel.healthConnectBridge.hasCompletedOnboarding()) {
+    if (!hasCompletedOnboarding) {
         HealthConnectOnboardingScreen(
             viewModel = viewModel,
             onComplete = {
@@ -122,9 +126,6 @@ fun HealthMindApp(
         }
     }
 
-    var currentScreen by remember { mutableStateOf(AppScreen.HOME) }
-    var activeCategoryDetail by remember { mutableStateOf<String?>(null) }
-    var aiInitialPrompt by remember { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     // Handle system back navigation smoothly

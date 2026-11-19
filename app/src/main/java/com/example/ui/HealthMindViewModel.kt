@@ -310,10 +310,6 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 // Complete onboarding automatically after successful Google Sign-In
                 // This allows the user to bypass the manual onboarding flow
                 healthConnectBridge.completeOnboarding()
-                
-                // Navigate to dashboard after successful Google Sign-In
-                // This bypasses the manual onboarding flow for convenience
-                currentScreen = AppScreen.HOME
             } else {
                 _uiState.update {
                     it.copy(notificationMessage = result.exceptionOrNull()?.message ?: "Sign in failed")
@@ -330,10 +326,6 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 _uiState.update { it.copy(notificationMessage = "Welcome, ${profile?.displayName}!") }
                 // Complete onboarding automatically after successful Email Sign-In
                 healthConnectBridge.completeOnboarding()
-                
-                // Navigate to dashboard after successful Email Sign-In
-                // This bypasses the manual onboarding flow for convenience
-                currentScreen = AppScreen.HOME
             }
         }
     }

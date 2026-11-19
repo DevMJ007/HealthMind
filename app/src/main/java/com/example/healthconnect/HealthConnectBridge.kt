@@ -89,6 +89,9 @@ class HealthConnectBridge(private val context: Context) {
     private val _onboardingStep = MutableStateFlow(OnboardingStep.WELCOME)
     val onboardingStep: StateFlow<OnboardingStep> = _onboardingStep.asStateFlow()
 
+    private val _hasCompletedOnboarding = MutableStateFlow(prefs.getBoolean("has_completed_onboarding", false))
+    val hasCompletedOnboardingFlow: StateFlow<Boolean> = _hasCompletedOnboarding.asStateFlow()
+
     private val _stepStatuses = MutableStateFlow<Map<OnboardingStep, PermissionStepStatus>>(emptyMap())
     val stepStatuses: StateFlow<Map<OnboardingStep, PermissionStepStatus>> = _stepStatuses.asStateFlow()
 
@@ -485,7 +488,7 @@ class HealthConnectBridge(private val context: Context) {
         }
     }
 
-    fun hasCompletedOnboarding(): Boolean = prefs.getBoolean("has_completed_onboarding", false)
+    fun hasCompletedOnboarding(): Boolean = _hasCompletedOnboarding.value
 
     fun setOnboardingStep(step: OnboardingStep) {
         _onboardingStep.value = step
@@ -513,6 +516,7 @@ class HealthConnectBridge(private val context: Context) {
 
     fun completeOnboarding() {
         prefs.edit().putBoolean("has_completed_onboarding", true).apply()
+        _hasCompletedOnboarding.value = true
         setOnboardingStep(OnboardingStep.FINISHED)
     }
 
