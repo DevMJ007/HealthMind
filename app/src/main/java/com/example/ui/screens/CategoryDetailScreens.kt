@@ -44,10 +44,21 @@ fun ActivityDetailScreen(
     var selectedTab by remember { mutableStateOf(0) }
     val tabs = listOf("Day", "Week", "Month")
 
-    val latestSteps = uiState.records.filter { it.type == HealthMetricType.STEPS }.maxByOrNull { it.timestamp }
+    val now = System.currentTimeMillis()
+    val calendar = Calendar.getInstance().apply {
+        timeInMillis = now
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }
+    val startOfDay = calendar.timeInMillis
+    val todaySteps = uiState.records
+        .filter { it.type == HealthMetricType.STEPS && it.timestamp >= startOfDay }
+        .sumOf { it.value.toLong() }
+    val stepsValue = if (todaySteps > 0) todaySteps.toInt() else uiState.records.filter { it.type == HealthMetricType.STEPS }.sumOf { it.value }.toInt()
     val latestCalories = uiState.records.filter { it.type == HealthMetricType.CALORIES }.maxByOrNull { it.timestamp }
-    val stepsValue = latestSteps?.value?.toInt()
-    val progressFraction = ((stepsValue ?: 0) / 10000f).coerceIn(0f, 1f)
+    val progressFraction = ((stepsValue) / 10000f).coerceIn(0f, 1f)
     val baseline = uiState.baselines[HealthMetricType.STEPS]
     val stepsBaseline = if (baseline != null && baseline.sampleCount >= 3) baseline else null
 

@@ -24,6 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.domain.model.*
+import com.example.healthconnect.HealthConnectConnectionState
 import com.example.ui.HealthMindViewModel
 import com.example.ui.components.*
 import com.example.ui.theme.*
@@ -103,6 +104,11 @@ fun HealthScreen(
                         Text("Log")
                     }
                 }
+            }
+
+            // Smartwatch Connection (Ambrane Wise Spirit via Da Fit & Health Connect)
+            item {
+                SmartwatchConnectionCard(viewModel = viewModel)
             }
 
             // Metric Selector Horizontal Chips
@@ -364,3 +370,102 @@ private fun StatSummaryCard(
         }
     }
 }
+
+@Composable
+fun SmartwatchConnectionCard(
+    viewModel: HealthMindViewModel
+) {
+    val connectionState by viewModel.healthConnectBridge.connectionState.collectAsState()
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = WarmSurface),
+        shape = RoundedCornerShape(20.dp),
+        border = CardDefaults.outlinedCardBorder(),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(PrimaryTerracotta.copy(alpha = 0.15f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Watch,
+                            contentDescription = null,
+                            tint = PrimaryTerracotta
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column {
+                        Text(
+                            text = "Ambrane Wise Spirit",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "Connected via Da Fit & Health Connect",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                    }
+                }
+                Badge(
+                    containerColor = when (connectionState) {
+                        HealthConnectConnectionState.CONNECTED -> Color(0xFF4CAF50)
+                        HealthConnectConnectionState.CONNECTING -> Color(0xFFFFC107)
+                        else -> Color(0xFFE57373)
+                    }
+                ) {
+                    Text(
+                        text = when (connectionState) {
+                            HealthConnectConnectionState.CONNECTED -> "Connected"
+                            HealthConnectConnectionState.CONNECTING -> "Syncing"
+                            else -> "Disconnected"
+                        },
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(color = WarmBorder)
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = "Available Metrics",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextSecondary
+                    )
+                    Text(
+                        text = "Steps, Heart Rate, Sleep, Calories, Distance",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                        color = TextPrimary
+                    )
+                }
+                TextButton(
+                    onClick = { viewModel.syncHealthConnectNow() }
+                ) {
+                    Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Sync Now")
+                }
+            }
+        }
+    }
+}
+
