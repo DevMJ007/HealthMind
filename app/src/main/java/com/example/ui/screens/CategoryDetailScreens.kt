@@ -66,18 +66,18 @@ fun ActivityDetailScreen(
         .filter { it.type == HealthMetricType.STEPS && it.timestamp >= thirtyDaysAgo }
         .sumOf { it.value.toLong() }
 
-    val stepsValue = when (selectedTab) {
-        0 -> if (todaySteps > 0) todaySteps.toInt() else uiState.records.filter { it.type == HealthMetricType.STEPS }.sumOf { it.value }.toInt()
-        1 -> if (weekSteps > 0) weekSteps.toInt() else (todaySteps * 7).toInt()
-        2 -> if (monthSteps > 0) monthSteps.toInt() else (todaySteps * 30).toInt()
-        else -> todaySteps.toInt()
+    val stepsValue: Long = when (selectedTab) {
+        0 -> if (todaySteps > 0) todaySteps else uiState.records.filter { it.type == HealthMetricType.STEPS }.sumOf { it.value.toLong() }
+        1 -> if (weekSteps > 0) weekSteps else (todaySteps * 7L)
+        2 -> if (monthSteps > 0) monthSteps else (todaySteps * 30L)
+        else -> todaySteps
     }
 
     val goalForTab = when (selectedTab) {
-        0 -> 10000
-        1 -> 70000
-        2 -> 300000
-        else -> 10000
+        0 -> 10000L
+        1 -> 70000L
+        2 -> 300000L
+        else -> 10000L
     }
 
     val progressFraction = (stepsValue.toFloat() / goalForTab.toFloat()).coerceIn(0f, 1f)
