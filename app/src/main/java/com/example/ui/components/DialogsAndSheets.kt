@@ -250,12 +250,13 @@ fun DocumentUploadDialog(
             }
 
             try {
-                val inputStream = context.contentResolver.openInputStream(uri)
-                val text = inputStream?.bufferedReader()?.use { it.readText() } ?: ""
-                documentContent = if (text.isNotBlank()) {
-                    text
+                val lowerName = name.lowercase(Locale.US)
+                if (lowerName.endsWith(".txt")) {
+                    val inputStream = context.contentResolver.openInputStream(uri)
+                    val text = inputStream?.bufferedReader()?.use { it.readText() } ?: ""
+                    documentContent = text.ifBlank { "Clinical Document ($name)" }
                 } else {
-                    "Clinical Document ($name): Scanned document or binary file selected successfully for AI biomarker extraction."
+                    documentContent = "Clinical Document Report ($name): Successfully selected image/document file for AI extraction and secure storage."
                 }
             } catch (e: Exception) {
                 Log.w("DocumentUpload", "Read error: ${e.message}")

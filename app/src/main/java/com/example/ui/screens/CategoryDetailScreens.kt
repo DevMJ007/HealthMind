@@ -57,17 +57,17 @@ fun ActivityDetailScreen(
     val thirtyDaysAgo = now - 30L * 24 * 3600 * 1000L
 
     val todaySteps = uiState.records
-        .filter { it.type == HealthMetricType.STEPS && it.timestamp >= startOfDay }
+        .filter { it.type == HealthMetricType.STEPS && it.timestamp >= startOfDay && !it.value.isNaN() && !it.value.isInfinite() && it.value >= 0.0 }
         .sumOf { it.value.toLong() }
     val weekSteps = uiState.records
-        .filter { it.type == HealthMetricType.STEPS && it.timestamp >= sevenDaysAgo }
+        .filter { it.type == HealthMetricType.STEPS && it.timestamp >= sevenDaysAgo && !it.value.isNaN() && !it.value.isInfinite() && it.value >= 0.0 }
         .sumOf { it.value.toLong() }
     val monthSteps = uiState.records
-        .filter { it.type == HealthMetricType.STEPS && it.timestamp >= thirtyDaysAgo }
+        .filter { it.type == HealthMetricType.STEPS && it.timestamp >= thirtyDaysAgo && !it.value.isNaN() && !it.value.isInfinite() && it.value >= 0.0 }
         .sumOf { it.value.toLong() }
 
     val stepsValue: Long = when (selectedTab) {
-        0 -> if (todaySteps > 0) todaySteps else uiState.records.filter { it.type == HealthMetricType.STEPS }.sumOf { it.value.toLong() }
+        0 -> if (todaySteps > 0) todaySteps else uiState.records.filter { it.type == HealthMetricType.STEPS && !it.value.isNaN() && !it.value.isInfinite() && it.value >= 0.0 }.sumOf { it.value.toLong() }
         1 -> if (weekSteps > 0) weekSteps else (todaySteps * 7L)
         2 -> if (monthSteps > 0) monthSteps else (todaySteps * 30L)
         else -> todaySteps
