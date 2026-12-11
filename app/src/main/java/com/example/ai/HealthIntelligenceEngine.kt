@@ -247,20 +247,25 @@ Recommended action: ${primaryArticle.clinicalRecommendation}
     }
 
     private fun callGeminiRest(prompt: String, baselineContext: String, articles: List<MedicalKnowledgeArticle>): String {
-        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key=$apiKey"
-        val url = URL(endpoint)
-        val connection = url.openConnection() as HttpURLConnection
-        connection.requestMethod = "POST"
-        connection.setRequestProperty("Content-Type", "application/json")
-        connection.connectTimeout = 30000
-        connection.readTimeout = 30000
-        connection.doOutput = true
+        val models = listOf("gemini-1.5-flash", "gemini-2.0-flash", "gemini-pro", "gemini-3.5-flash")
+        var lastException: Exception? = null
 
-        val evidenceText = articles.take(2).joinToString("\n") {
-            "- ${it.title} (${it.organization}, ${it.year}): ${it.summary}"
-        }
+        for (modelName in models) {
+            try {
+                val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent?key=$apiKey"
+                val url = URL(endpoint)
+                val connection = url.openConnection() as HttpURLConnection
+                connection.requestMethod = "POST"
+                connection.setRequestProperty("Content-Type", "application/json")
+                connection.connectTimeout = 30000
+                connection.readTimeout = 30000
+                connection.doOutput = true
 
-        val systemPrompt = """
+                val evidenceText = articles.take(2).joinToString("\n") {
+                    "- ${it.title} (${it.organization}, ${it.year}): ${it.summary}"
+                }
+
+                val systemPrompt = """
 You are HealthMind AI, an evidence-grounded health intelligence system.
 User Baseline Context: $baselineContext
 Retrieved Medical Evidence:
@@ -271,36 +276,40 @@ Rules:
 2. Use cautious medical phrasing: 'may associate with', 'your recorded data shows', 'consider discussing with a doctor'.
 3. Never issue absolute medical diagnoses or claim definitive cure.
 4. Keep the response concise, clear, and structured with bullet points.
-        """.trimIndent()
+                """.trimIndent()
 
-        val jsonRequest = JSONObject().apply {
-            put("contents", JSONArray().apply {
-                put(JSONObject().apply {
-                    put("parts", JSONArray().apply {
-                        put(JSONObject().put("text", "$systemPrompt\n\nUser Question: $prompt"))
+                val jsonRequest = JSONObject().apply {
+                    put("contents", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("parts", JSONArray().apply {
+                                put(JSONObject().put("text", "$systemPrompt\n\nUser Question: $prompt"))
+                            })
+                        })
                     })
-                })
-            })
-        }
+                }
 
-        connection.outputStream.use { os ->
-            os.write(jsonRequest.toString().toByteArray(Charsets.UTF_8))
-        }
+                connection.outputStream.use { os ->
+                    os.write(jsonRequest.toString().toByteArray(Charsets.UTF_8))
+                }
 
-        val responseCode = connection.responseCode
-        if (responseCode == 200) {
-            val responseBody = connection.inputStream.bufferedReader().use { it.readText() }
-            val root = JSONObject(responseBody)
-            val candidates = root.optJSONArray("candidates")
-            val firstCandidate = candidates?.optJSONObject(0)
-            val content = firstCandidate?.optJSONObject("content")
-            val parts = content?.optJSONArray("parts")
-            val text = parts?.optJSONObject(0)?.optString("text")
-            if (!text.isNullOrEmpty()) {
-                return text
+                val responseCode = connection.responseCode
+                if (responseCode == 200) {
+                    val responseBody = connection.inputStream.bufferedReader().use { it.readText() }
+                    val root = JSONObject(responseBody)
+                    val candidates = root.optJSONArray("candidates")
+                    val firstCandidate = candidates?.optJSONObject(0)
+                    val content = firstCandidate?.optJSONObject("content")
+                    val parts = content?.optJSONArray("parts")
+                    val text = parts?.optJSONObject(0)?.optString("text")
+                    if (!text.isNullOrEmpty()) {
+                        return text
+                    }
+                }
+            } catch (e: Exception) {
+                lastException = e
             }
         }
-        throw RuntimeException("Gemini API returned status $responseCode")
+        throw lastException ?: RuntimeException("Gemini API call failed across all models")
     }
 
     // Generator for full clinical health reports
