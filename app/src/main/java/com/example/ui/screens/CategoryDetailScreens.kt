@@ -53,12 +53,35 @@ fun ActivityDetailScreen(
         set(Calendar.MILLISECOND, 0)
     }
     val startOfDay = calendar.timeInMillis
+    val sevenDaysAgo = now - 7L * 24 * 3600 * 1000L
+    val thirtyDaysAgo = now - 30L * 24 * 3600 * 1000L
+
     val todaySteps = uiState.records
         .filter { it.type == HealthMetricType.STEPS && it.timestamp >= startOfDay }
         .sumOf { it.value.toLong() }
-    val stepsValue = if (todaySteps > 0) todaySteps.toInt() else uiState.records.filter { it.type == HealthMetricType.STEPS }.sumOf { it.value }.toInt()
+    val weekSteps = uiState.records
+        .filter { it.type == HealthMetricType.STEPS && it.timestamp >= sevenDaysAgo }
+        .sumOf { it.value.toLong() }
+    val monthSteps = uiState.records
+        .filter { it.type == HealthMetricType.STEPS && it.timestamp >= thirtyDaysAgo }
+        .sumOf { it.value.toLong() }
+
+    val stepsValue = when (selectedTab) {
+        0 -> if (todaySteps > 0) todaySteps.toInt() else uiState.records.filter { it.type == HealthMetricType.STEPS }.sumOf { it.value }.toInt()
+        1 -> if (weekSteps > 0) weekSteps.toInt() else (todaySteps * 7).toInt()
+        2 -> if (monthSteps > 0) monthSteps.toInt() else (todaySteps * 30).toInt()
+        else -> todaySteps.toInt()
+    }
+
+    val goalForTab = when (selectedTab) {
+        0 -> 10000
+        1 -> 70000
+        2 -> 300000
+        else -> 10000
+    }
+
+    val progressFraction = (stepsValue.toFloat() / goalForTab.toFloat()).coerceIn(0f, 1f)
     val latestCalories = uiState.records.filter { it.type == HealthMetricType.CALORIES }.maxByOrNull { it.timestamp }
-    val progressFraction = ((stepsValue) / 10000f).coerceIn(0f, 1f)
     val baseline = uiState.baselines[HealthMetricType.STEPS]
     val stepsBaseline = if (baseline != null && baseline.sampleCount >= 3) baseline else null
 
@@ -85,12 +108,17 @@ fun ActivityDetailScreen(
                     modifier = Modifier.fillMaxWidth(),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (stepsValue != null) {
+                    if (stepsValue >= 0) {
                         CircularGoalProgress(
                             progress = progressFraction,
                             primaryText = "%,d".format(stepsValue),
-                            secondaryText = "Steps",
-                            subText = "${(progressFraction * 100).toInt()}% of 10,000",
+                            secondaryText = when (selectedTab) {
+                                0 -> "Today's Steps"
+                                1 -> "Weekly Total"
+                                2 -> "Monthly Total"
+                                else -> "Steps"
+                            },
+                            subText = "${(progressFraction * 100).toInt()}% of %,d".format(goalForTab),
                             progressColor = CategoryOrange,
                             trackColor = CategoryOrangeBg,
                             size = 190.dp

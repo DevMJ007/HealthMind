@@ -125,6 +125,15 @@ class HealthIntelligenceEngine(private val apiKey: String = "") {
         userBaselines: List<PersonalBaseline>,
         recentRecords: List<HealthRecord>
     ): ChatMessage = withContext(Dispatchers.IO) {
+        val lowerQ = userQuery.trim().lowercase(Locale.ROOT)
+        if (lowerQ in listOf("hi", "hello", "hey", "good morning", "good afternoon", "good evening", "greetings", "sup", "howdy", "hiya")) {
+            return@withContext ChatMessage(
+                sender = MessageSender.AI_ASSISTANT,
+                text = "Hello! I am HealthMind AI, your personal health intelligence assistant. How can I help you with your health records, activity, sleep, or wellness questions today?",
+                isSafetyVerified = true
+            )
+        }
+
         val retrievedArticles = MedicalKnowledgeBase.search(userQuery)
         val sources = retrievedArticles.take(3).map {
             MedicalEvidence(
