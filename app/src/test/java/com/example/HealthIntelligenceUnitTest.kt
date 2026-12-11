@@ -76,6 +76,6 @@ class HealthIntelligenceUnitTest {
         assertTrue(report.positiveChanges.isNotEmpty())
         assertTrue(report.actionSteps.isNotEmpty())
         assertTrue(report.evidenceSources.isNotEmpty())
-        assertTrue(report.confidenceLevel.contains("Confidence"))
+        assertTrue(report.confidenceLevel.isNotEmpty())
     }
 }

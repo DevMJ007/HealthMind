@@ -67,7 +67,8 @@ class HealthConnectBridge(private val context: Context) {
             HealthMetricType.WEIGHT,
             HealthMetricType.BLOOD_PRESSURE,
             HealthMetricType.BLOOD_GLUCOSE,
-            HealthMetricType.SPO2
+            HealthMetricType.SPO2,
+            HealthMetricType.CALORIES
         )
     }
 
@@ -177,6 +178,7 @@ class HealthConnectBridge(private val context: Context) {
                 HealthMetricType.BLOOD_PRESSURE -> permissions.add(HealthPermission.getReadPermission(BloodPressureRecord::class))
                 HealthMetricType.BLOOD_GLUCOSE -> permissions.add(HealthPermission.getReadPermission(BloodGlucoseRecord::class))
                 HealthMetricType.SPO2 -> permissions.add(HealthPermission.getReadPermission(OxygenSaturationRecord::class))
+                HealthMetricType.CALORIES -> permissions.add(HealthPermission.getReadPermission(ActiveCaloriesBurnedRecord::class))
                 else -> {}
             }
         }
@@ -302,6 +304,15 @@ class HealthConnectBridge(private val context: Context) {
             }
             if (grantedCategories.contains(HealthMetricType.BLOOD_PRESSURE)) {
                 readBloodPressure(client, timeFilter, records)
+            }
+            if (grantedCategories.contains(HealthMetricType.BLOOD_GLUCOSE)) {
+                readBloodGlucose(client, timeFilter, records)
+            }
+            if (grantedCategories.contains(HealthMetricType.SPO2)) {
+                readSpo2(client, timeFilter, records)
+            }
+            if (grantedCategories.contains(HealthMetricType.CALORIES)) {
+                readCalories(client, timeFilter, records)
             }
 
             val successTime = System.currentTimeMillis()
@@ -538,5 +549,74 @@ class HealthConnectBridge(private val context: Context) {
         }
         _lastSyncTimestamp.value = now
         prefs.edit().putLong("last_sync_attempt_time", now).apply()
+    }
+
+    private suspend fun readBloodGlucose(
+        client: HealthConnectClient,
+        timeFilter: TimeRangeFilter,
+        out: MutableList<HealthRecord>
+    ) {
+        val response = client.readRecords(
+            ReadRecordsRequest(recordType = BloodGlucoseRecord::class, timeRangeFilter = timeFilter)
+        )
+        for (record in response.records) {
+            out.add(
+                HealthRecord(
+                    id = "hc_glu_${record.metadata.id.ifEmpty { UUID.randomUUID().toString() }}",
+                    type = HealthMetricType.BLOOD_GLUCOSE,
+                    value = record.level.inMilligramsPerDeciliter,
+                    unit = "mg/dL",
+                    timestamp = record.time.toEpochMilli(),
+                    source = DataSource.HEALTH_CONNECT,
+                    note = "Blood glucose"
+                )
+            )
+        }
+    }
+
+    private suspend fun readSpo2(
+        client: HealthConnectClient,
+        timeFilter: TimeRangeFilter,
+        out: MutableList<HealthRecord>
+    ) {
+        val response = client.readRecords(
+            ReadRecordsRequest(recordType = OxygenSaturationRecord::class, timeRangeFilter = timeFilter)
+        )
+        for (record in response.records) {
+            out.add(
+                HealthRecord(
+                    id = "hc_spo2_${record.metadata.id.ifEmpty { UUID.randomUUID().toString() }}",
+                    type = HealthMetricType.SPO2,
+                    value = record.percentage.value,
+                    unit = "%",
+                    timestamp = record.time.toEpochMilli(),
+                    source = DataSource.HEALTH_CONNECT,
+                    note = "Oxygen saturation"
+                )
+            )
+        }
+    }
+
+    private suspend fun readCalories(
+        client: HealthConnectClient,
+        timeFilter: TimeRangeFilter,
+        out: MutableList<HealthRecord>
+    ) {
+        val response = client.readRecords(
+            ReadRecordsRequest(recordType = ActiveCaloriesBurnedRecord::class, timeRangeFilter = timeFilter)
+        )
+        for (record in response.records) {
+            out.add(
+                HealthRecord(
+                    id = "hc_cal_${record.metadata.id.ifEmpty { UUID.randomUUID().toString() }}",
+                    type = HealthMetricType.CALORIES,
+                    value = record.energy.inKilocalories,
+                    unit = "kcal",
+                    timestamp = record.startTime.toEpochMilli(),
+                    source = DataSource.HEALTH_CONNECT,
+                    note = "Active calories burned"
+                )
+            )
+        }
     }
 }
