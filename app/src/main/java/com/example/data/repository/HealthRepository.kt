@@ -147,6 +147,7 @@ class HealthRepository(private val context: Context) {
     suspend fun calculatePersonalBaseline(metricType: HealthMetricType): PersonalBaseline = withContext(Dispatchers.IO) {
         val thirtyDaysAgo = System.currentTimeMillis() - (30L * 24 * 3600 * 1000L)
         val records = recordDao.getRecordsForTypeSince(metricType.name, thirtyDaysAgo)
+            .filter { !it.value.isNaN() && !it.value.isInfinite() }
 
         if (records.size < 3) {
             return@withContext PersonalBaseline(
