@@ -25,11 +25,16 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.domain.model.HealthMetricType
+import com.example.domain.model.HealthPeriod
+import com.example.domain.model.HealthPeriods
 import com.example.domain.model.MetricStatus
+import com.example.domain.model.dailyStepTotalsByDate
 import com.example.ui.HealthMindViewModel
 import com.example.ui.components.*
 import com.example.ui.theme.*
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.format.DateTimeFormatter
 import java.util.*
 
 // -------------------------------------------------------------------------
@@ -41,49 +46,49 @@ fun ActivityDetailScreen(
     onBack: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsState()
+    val dailyStepTotal by viewModel.dailyStepTotal.collectAsState()
+    val goals by viewModel.goals.collectAsState()
     var selectedTab by remember { mutableStateOf(0) }
     val tabs = listOf("Day", "Week", "Month")
-
-    val now = System.currentTimeMillis()
-    val calendar = Calendar.getInstance().apply {
-        timeInMillis = now
-        set(Calendar.HOUR_OF_DAY, 0)
-        set(Calendar.MINUTE, 0)
-        set(Calendar.SECOND, 0)
-        set(Calendar.MILLISECOND, 0)
+    val selectedPeriod = when (selectedTab) {
+        1 -> HealthPeriod.WEEK
+        2 -> HealthPeriod.MONTH
+        else -> HealthPeriod.DAY
     }
-    val startOfDay = calendar.timeInMillis
-    val sevenDaysAgo = now - 7L * 24 * 3600 * 1000L
-    val thirtyDaysAgo = now - 30L * 24 * 3600 * 1000L
-
-    val todaySteps = uiState.records
-        .filter { it.type == HealthMetricType.STEPS && it.timestamp >= startOfDay && !it.value.isNaN() && !it.value.isInfinite() && it.value >= 0.0 }
-        .sumOf { it.value.toLong() }
-    val weekSteps = uiState.records
-        .filter { it.type == HealthMetricType.STEPS && it.timestamp >= sevenDaysAgo && !it.value.isNaN() && !it.value.isInfinite() && it.value >= 0.0 }
-        .sumOf { it.value.toLong() }
-    val monthSteps = uiState.records
-        .filter { it.type == HealthMetricType.STEPS && it.timestamp >= thirtyDaysAgo && !it.value.isNaN() && !it.value.isInfinite() && it.value >= 0.0 }
-        .sumOf { it.value.toLong() }
-
-    val stepsValue: Long = when (selectedTab) {
-        0 -> if (todaySteps > 0) todaySteps else uiState.records.filter { it.type == HealthMetricType.STEPS && !it.value.isNaN() && !it.value.isInfinite() && it.value >= 0.0 }.sumOf { it.value.toLong() }
-        1 -> if (weekSteps > 0) weekSteps else (todaySteps * 7L)
-        2 -> if (monthSteps > 0) monthSteps else (todaySteps * 30L)
-        else -> todaySteps
+    val range = HealthPeriods.current(selectedPeriod)
+    val stepRecords = uiState.records.filter {
+        it.type == HealthMetricType.STEPS && range.contains(it.timestamp) && it.value.isFinite() && it.value >= 0.0
     }
-
-    val goalForTab = when (selectedTab) {
-        0 -> 10000L
-        1 -> 70000L
-        2 -> 300000L
-        else -> 10000L
-    }
-
+    val storedStepTotalsByDay = dailyStepTotalsByDate(stepRecords, range.zone)
+    val storedSteps = storedStepTotalsByDay.values.sum()
+    val sensorFallback = if (selectedPeriod == HealthPeriod.DAY && storedSteps == 0L) dailyStepTotal else 0L
+    val stepsValue = storedSteps + sensorFallback
+    val hasStepData = storedStepTotalsByDay.isNotEmpty() || sensorFallback > 0L
+    val goalForTab = (goals.dailySteps.toLong().coerceAtLeast(1L) * range.elapsedDays).coerceAtLeast(1L)
     val progressFraction = (stepsValue.toFloat() / goalForTab.toFloat()).coerceIn(0f, 1f)
-    val latestCalories = uiState.records.filter { it.type == HealthMetricType.CALORIES }.maxByOrNull { it.timestamp }
+    val latestCalories = uiState.records
+        .filter { it.type == HealthMetricType.CALORIES && range.contains(it.timestamp) && it.value.isFinite() }
+        .maxByOrNull { it.timestamp }
+    val localZone = range.zone
+    val stepsByDay = storedStepTotalsByDay.toMutableMap()
+    if (sensorFallback > 0L) stepsByDay[range.currentDate] = sensorFallback
+    val chartDates = (0 until range.elapsedDays.toInt()).map { range.startDate.plusDays(it.toLong()) }
+    val chartValues = chartDates.map { stepsByDay[it] ?: 0L }
+    val maxChartValue = chartValues.maxOrNull()?.coerceAtLeast(1L) ?: 1L
+    val chartBars = chartValues.map { it.toFloat() / maxChartValue }
+    val chartLabels = if (chartDates.size <= 1) {
+        listOf("Today")
+    } else {
+        listOf(
+            chartDates.first().format(DateTimeFormatter.ofPattern("d MMM", Locale.getDefault())),
+            chartDates[chartDates.size / 2].format(DateTimeFormatter.ofPattern("d MMM", Locale.getDefault())),
+            chartDates.last().format(DateTimeFormatter.ofPattern("d MMM", Locale.getDefault()))
+        ).distinct()
+    }
     val baseline = uiState.baselines[HealthMetricType.STEPS]
     val stepsBaseline = if (baseline != null && baseline.sampleCount >= 3) baseline else null
+
+    LaunchedEffect(viewModel) { viewModel.syncHealthConnectNow(showNotifications = false) }
 
     Column(
         modifier = Modifier
@@ -100,7 +105,16 @@ fun ActivityDetailScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             item { TimeTabSelector(tabs = tabs, selectedIndex = selectedTab, onSelect = { selectedTab = it }) }
-            item { DateNavigator(dateText = remember { SimpleDateFormat("EEE, d MMM yyyy", Locale.US).format(Date()) }) }
+            item { DateNavigator(dateText = range.displayLabel()) }
+            item {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { viewModel.syncHealthConnectNow() }) {
+                        Icon(Icons.Default.Refresh, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Refresh")
+                    }
+                }
+            }
 
             // Circular Step Progress Ring (real data or empty state)
             item {
@@ -108,7 +122,7 @@ fun ActivityDetailScreen(
                     modifier = Modifier.fillMaxWidth(),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (stepsValue >= 0) {
+                    if (hasStepData) {
                         CircularGoalProgress(
                             progress = progressFraction,
                             primaryText = "%,d".format(stepsValue),
@@ -124,15 +138,20 @@ fun ActivityDetailScreen(
                             size = 190.dp
                         )
                     } else {
-                        CircularGoalProgress(
-                            progress = 0f,
-                            primaryText = "No data",
-                            secondaryText = "Steps",
-                            subText = "Connect Health Connect",
-                            progressColor = CategoryOrange,
-                            trackColor = CategoryOrangeBg,
-                            size = 190.dp
-                        )
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                CircularGoalProgress(
+                                    progress = 0f,
+                                    primaryText = "No data",
+                                    secondaryText = "Steps",
+                                    subText = "No step records for this period",
+                                    progressColor = CategoryOrange,
+                                    trackColor = CategoryOrangeBg,
+                                    size = 190.dp
+                                )
+                                TextButton(onClick = { viewModel.syncHealthConnectNow() }) {
+                                    Text("Check Health Connect access")
+                                }
+                            }
                     }
                 }
             }
@@ -144,8 +163,8 @@ fun ActivityDetailScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     MiniStatCard(
-                        title = "Latest steps",
-                        value = stepsValue?.let { "%,d".format(it) } ?: "No data",
+                        title = "Period total",
+                        value = if (hasStepData) "%,d".format(stepsValue) else "No data",
                         modifier = Modifier.weight(1f)
                     )
                     MiniStatCard(
@@ -154,10 +173,31 @@ fun ActivityDetailScreen(
                         modifier = Modifier.weight(1f)
                     )
                     MiniStatCard(
-                        title = "Records",
-                        value = uiState.records.count { it.type == HealthMetricType.STEPS }.toString(),
+                        title = "Days with data",
+                        value = storedStepTotalsByDay.size.let { count -> if (sensorFallback > 0L && count == 0) "1" else count.toString() },
                         modifier = Modifier.weight(1f)
                     )
+                }
+            }
+
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = WarmSurface),
+                    shape = RoundedCornerShape(20.dp),
+                    border = CardDefaults.outlinedCardBorder().copy(brush = Brush.linearGradient(listOf(WarmBorder, WarmBorder))),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(18.dp)) {
+                        Text("DAILY STEPS", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = TextSecondary)
+                        Spacer(modifier = Modifier.height(12.dp))
+                        HourlyBarChart(bars = chartBars, labels = chartLabels, barColor = CategoryOrange)
+                        Text(
+                            text = "${range.displayLabel()} · local calendar dates",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextTertiary,
+                            modifier = Modifier.padding(top = 8.dp)
+                        )
+                    }
                 }
             }
 
@@ -178,7 +218,7 @@ fun ActivityDetailScreen(
                         Spacer(modifier = Modifier.height(8.dp))
                         if (stepsBaseline != null) {
                             Text(
-                                text = "Average: ${String.format(Locale.US, "%,.0f", stepsBaseline.averageValue)} steps/day (${stepsBaseline.sampleCount} records)",
+                                text = "Average: ${String.format(Locale.US, "%,.0f", stepsBaseline.averageValue)} steps/day (${stepsBaseline.sampleCount} days)",
                                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                                 color = TextPrimary
                             )
@@ -213,16 +253,51 @@ fun SleepDetailScreen(
     onBack: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsState()
+    val goals by viewModel.goals.collectAsState()
     var selectedTab by remember { mutableStateOf(0) }
     val tabs = listOf("Day", "Week", "Month")
-
-    val sleepRecords = uiState.records.filter { it.type == HealthMetricType.SLEEP }
-    val latestSleep = sleepRecords.maxByOrNull { it.timestamp }
+    val selectedPeriod = when (selectedTab) {
+        1 -> HealthPeriod.WEEK
+        2 -> HealthPeriod.MONTH
+        else -> HealthPeriod.DAY
+    }
+    val range = HealthPeriods.current(selectedPeriod)
+    fun sessionEnd(record: com.example.domain.model.HealthRecord) =
+        record.timestamp + (record.value * 3_600_000.0).toLong()
+    val sleepRecords = uiState.records.filter {
+        it.type == HealthMetricType.SLEEP && it.value.isFinite() && it.value > 0.0 &&
+            range.contains(sessionEnd(it))
+    }
+    val totalSleepHours = sleepRecords.sumOf { it.value }
+    val latestSleep = sleepRecords.maxByOrNull(::sessionEnd)
     val baseline = uiState.baselines[HealthMetricType.SLEEP]
     val sleepBaseline = if (baseline != null && baseline.sampleCount >= 3) baseline else null
-
-    val latestSleepHours = latestSleep?.value
-    val sleepProgress = if (latestSleepHours != null) (latestSleepHours / 8.0).coerceIn(0.0, 1.0).toFloat() else 0f
+    val goalForPeriod = (goals.sleepHours * range.elapsedDays).coerceAtLeast(1f)
+    val sleepProgress = (totalSleepHours.toFloat() / goalForPeriod).coerceIn(0f, 1f)
+    val sleepByDay = sleepRecords.groupBy {
+        Instant.ofEpochMilli(sessionEnd(it)).atZone(range.zone).toLocalDate()
+    }.mapValues { (_, records) -> records.sumOf { it.value } }
+    val chartDates = (0 until range.elapsedDays.toInt()).map { range.startDate.plusDays(it.toLong()) }
+    val maxSleepHours = chartDates.maxOfOrNull { sleepByDay[it] ?: 0.0 }?.coerceAtLeast(1.0) ?: 1.0
+    val chartBars = chartDates.map { ((sleepByDay[it] ?: 0.0) / maxSleepHours).toFloat() }
+    val chartLabels = if (chartDates.size <= 1) listOf("Today") else listOf(
+        chartDates.first().format(DateTimeFormatter.ofPattern("d MMM", Locale.getDefault())),
+        chartDates[chartDates.size / 2].format(DateTimeFormatter.ofPattern("d MMM", Locale.getDefault())),
+        chartDates.last().format(DateTimeFormatter.ofPattern("d MMM", Locale.getDefault()))
+    ).distinct()
+    val timeFormat = DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault())
+    val latestStart = latestSleep?.let { Instant.ofEpochMilli(it.timestamp).atZone(range.zone).format(timeFormat) }
+    val latestEnd = latestSleep?.let { Instant.ofEpochMilli(sessionEnd(it)).atZone(range.zone).format(timeFormat) }
+    val latestSource = latestSleep?.note?.let { Regex("(?:^|;)source=([^;]+)").find(it)?.groupValues?.getOrNull(1) }
+    val sleepStages = latestSleep?.note.orEmpty().let { note ->
+        Regex("stage_(\\d+)_minutes=(\\d+)").findAll(note).mapNotNull { match ->
+            val stage = match.groupValues[1].toIntOrNull() ?: return@mapNotNull null
+            val minutes = match.groupValues[2].toLongOrNull() ?: return@mapNotNull null
+            stage to minutes
+        }.toList()
+    }
+    val sleepPermissionGranted = HealthMetricType.SLEEP in uiState.syncState.grantedCategories
+    LaunchedEffect(viewModel) { viewModel.syncHealthConnectNow(showNotifications = false) }
 
     Column(
         modifier = Modifier
@@ -239,45 +314,71 @@ fun SleepDetailScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             item { TimeTabSelector(tabs = tabs, selectedIndex = selectedTab, onSelect = { selectedTab = it }) }
-            item { DateNavigator(dateText = remember { SimpleDateFormat("EEE, d MMM yyyy", Locale.US).format(Date()) }) }
+            item { DateNavigator(dateText = range.displayLabel()) }
+            item {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = uiState.syncState.lastSyncTime?.let {
+                            "Last updated ${SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).format(Date(it))}"
+                        } ?: "Not synced yet",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextTertiary
+                    )
+                    TextButton(onClick = { viewModel.syncHealthConnectNow() }) {
+                        Icon(Icons.Default.Refresh, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Refresh")
+                    }
+                }
+            }
 
-            // Sleep total ring (real data or empty state)
             item {
                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    if (latestSleepHours != null) {
-                        val h = latestSleepHours.toInt()
-                        val m = ((latestSleepHours % 1) * 60).toInt()
+                    if (sleepRecords.isNotEmpty()) {
+                        val h = totalSleepHours.toInt()
+                        val m = ((totalSleepHours % 1) * 60).toInt()
                         CircularGoalProgress(
                             progress = sleepProgress,
                             primaryText = "${h}h ${m}m",
-                            secondaryText = "Total Sleep",
-                            subText = "Latest recorded session",
+                            secondaryText = "Period Sleep",
+                            subText = "${sleepRecords.size} recorded session(s) · goal ${goalForPeriod.toInt()} h",
                             progressColor = CategoryPurple,
                             trackColor = CategoryPurpleBg,
                             size = 190.dp
                         )
                     } else {
-                        CircularGoalProgress(
-                            progress = 0f,
-                            primaryText = "No data",
-                            secondaryText = "Total Sleep",
-                            subText = "Connect Health Connect",
-                            progressColor = CategoryPurple,
-                            trackColor = CategoryPurpleBg,
-                            size = 190.dp
-                        )
+                        val emptyMessage = when {
+                            !sleepPermissionGranted -> "Sleep permission is not granted in Health Connect."
+                            uiState.syncState.status == com.example.data.repository.HealthConnectSyncStatus.SYNC_ERROR -> uiState.syncState.message
+                            else -> "No sleep records were found for ${range.displayLabel().lowercase(Locale.getDefault())}. Missing records do not mean you did not sleep."
+                        }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularGoalProgress(
+                                progress = 0f,
+                                primaryText = "No data",
+                                secondaryText = "Period Sleep",
+                                subText = emptyMessage,
+                                progressColor = CategoryPurple,
+                                trackColor = CategoryPurpleBg,
+                                size = 190.dp
+                            )
+                            if (!sleepPermissionGranted) {
+                                TextButton(onClick = { viewModel.setHealthConnectSetupOpen(true) }) {
+                                    Text("Review Health Connect access")
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            // Sleep session count
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     MiniStatCard(
-                        title = "Sleep sessions",
+                        title = "Period sessions",
                         value = sleepRecords.size.toString(),
                         modifier = Modifier.weight(1f)
                     )
@@ -293,6 +394,57 @@ fun SleepDetailScreen(
                         value = sleepBaseline?.status?.name?.lowercase()?.replace('_', ' ')?.replaceFirstChar { it.uppercase() } ?: "Establishing",
                         modifier = Modifier.weight(1f)
                     )
+                }
+            }
+
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = WarmSurface),
+                    shape = RoundedCornerShape(20.dp),
+                    border = CardDefaults.outlinedCardBorder().copy(brush = Brush.linearGradient(listOf(WarmBorder, WarmBorder))),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(18.dp)) {
+                        Text("SLEEP HISTORY", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = TextSecondary)
+                        Spacer(modifier = Modifier.height(12.dp))
+                        HourlyBarChart(bars = chartBars, labels = chartLabels, barColor = CategoryPurple)
+                        Text(range.displayLabel(), style = MaterialTheme.typography.labelSmall, color = TextTertiary, modifier = Modifier.padding(top = 8.dp))
+                    }
+                }
+            }
+
+            if (latestSleep != null) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = WarmSurface),
+                        shape = RoundedCornerShape(20.dp),
+                        border = CardDefaults.outlinedCardBorder().copy(brush = Brush.linearGradient(listOf(WarmBorder, WarmBorder))),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("LATEST SESSION", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = TextSecondary)
+                            Text("${latestStart ?: "Start unavailable"} – ${latestEnd ?: "Wake time unavailable"}", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+                            Text("Source: ${latestSource ?: "Not reported by the source"}", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                            Spacer(Modifier.height(4.dp))
+                            Text("Sleep stages", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold), color = TextPrimary)
+                            if (sleepStages.isEmpty()) {
+                                Text("Stages were not included in this sleep record.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                            } else {
+                                sleepStages.forEach { (stage, minutes) ->
+                                    val label = when (stage) {
+                                        1, 7 -> "Awake"
+                                        2 -> "Sleep (stage unspecified)"
+                                        3 -> "Out of bed"
+                                        4 -> "Light"
+                                        5 -> "Deep"
+                                        6 -> "REM"
+                                        else -> "Unknown stage"
+                                    }
+                                    Text("$label · ${minutes / 60}h ${minutes % 60}m", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

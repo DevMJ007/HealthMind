@@ -18,9 +18,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import android.app.Activity
+import androidx.activity.compose.LocalActivity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -41,7 +40,7 @@ fun AuthScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     val isLoading = authState is AuthState.Loading
-    val activity = LocalContext.current as? Activity
+    val activity = LocalActivity.current
     var showPhoneAuth by remember { mutableStateOf(false) }
 
     LaunchedEffect(authState) {

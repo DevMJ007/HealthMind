@@ -1,6 +1,7 @@
 package com.example.data.local
 
 import androidx.room.Entity
+import androidx.room.ColumnInfo
 import androidx.room.PrimaryKey
 import androidx.room.TypeConverter
 import androidx.room.TypeConverters
@@ -17,7 +18,8 @@ data class HealthRecordEntity(
     val unit: String,
     val timestamp: Long,
     val source: String,
-    val note: String?
+    val note: String?,
+    @ColumnInfo(defaultValue = "''") val userId: String = ""
 )
 
 @Entity(tableName = "emergency_contacts")
@@ -27,7 +29,8 @@ data class EmergencyContactEntity(
     val name: String,
     val phone: String,
     val relationship: String,
-    val isPrimary: Boolean
+    val isPrimary: Boolean,
+    @ColumnInfo(defaultValue = "''") val userId: String = ""
 )
 
 @Entity(tableName = "sos_history")
@@ -39,7 +42,8 @@ data class SosHistoryEntity(
     val lastLatitude: Double,
     val lastLongitude: Double,
     val contactsNotifiedCount: Int,
-    val trackingUrl: String
+    val trackingUrl: String,
+    @ColumnInfo(defaultValue = "''") val userId: String = ""
 )
 
 @Entity(tableName = "health_documents")
@@ -50,5 +54,11 @@ data class HealthDocumentEntity(
     val fileType: String,
     val uploadTimestamp: Long,
     val extractedCount: Int,
-    val rawContent: String
+    val rawContent: String,
+    @ColumnInfo(defaultValue = "''") val userId: String = "",
+    @ColumnInfo(defaultValue = "''") val storagePath: String = "",
+    @ColumnInfo(defaultValue = "''") val summary: String = "",
+    @ColumnInfo(defaultValue = "'[]'") val extractedJson: String = "[]",
+    @ColumnInfo(defaultValue = "0") val fileSizeBytes: Long = 0L,
+    @ColumnInfo(defaultValue = "'pending_review'") val reviewStatus: String = "pending_review"
 )

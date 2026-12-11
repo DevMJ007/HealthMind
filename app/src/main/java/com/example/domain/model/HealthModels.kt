@@ -143,5 +143,7 @@ data class UploadedDocument(
     val fileType: String,
     val uploadTimestamp: Long,
     val extractedCount: Int,
-    val summary: String
+    val summary: String,
+    val storagePath: String = "",
+    val reviewStatus: String = "pending_review"
 )

@@ -42,6 +42,7 @@ fun AiIntelligenceScreen(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     var inputQuery by remember { mutableStateOf(initialPrompt ?: "") }
+    var isHistoryMenuExpanded by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     LaunchedEffect(uiState.chatMessages.size) {
@@ -100,6 +101,37 @@ fun AiIntelligenceScreen(
                     color = TextSecondary
                 )
             }
+            Spacer(modifier = Modifier.weight(1f))
+            IconButton(onClick = { viewModel.startNewChat() }, enabled = !uiState.isChatLoading) {
+                Icon(Icons.Default.Add, contentDescription = "New chat", tint = PrimaryTerracotta)
+            }
+            Box {
+                IconButton(onClick = { isHistoryMenuExpanded = true }) {
+                    Icon(Icons.Default.History, contentDescription = "Chat history", tint = PrimaryTerracotta)
+                }
+                DropdownMenu(
+                    expanded = isHistoryMenuExpanded,
+                    onDismissRequest = { isHistoryMenuExpanded = false }
+                ) {
+                    if (uiState.chatSessions.isEmpty()) {
+                        DropdownMenuItem(
+                            text = { Text("No saved conversations") },
+                            onClick = { isHistoryMenuExpanded = false },
+                            enabled = false
+                        )
+                    } else {
+                        uiState.chatSessions.forEach { session ->
+                            DropdownMenuItem(
+                                text = { Text(session.title, maxLines = 1) },
+                                onClick = {
+                                    isHistoryMenuExpanded = false
+                                    viewModel.loadChatSession(session.id)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         HorizontalDivider(color = WarmBorder)
@@ -145,7 +177,8 @@ fun AiIntelligenceScreen(
             items(uiState.chatMessages) { msg ->
                 AiMessageBubble(
                     message = msg,
-                    onQuickAction = { action -> viewModel.sendChatMessage(action) }
+                    onQuickAction = { action -> viewModel.sendChatMessage(action) },
+                    onRetry = { viewModel.retryLastChatMessage() }
                 )
             }
 
@@ -249,7 +282,8 @@ fun AiIntelligenceScreen(
 @Composable
 private fun AiMessageBubble(
     message: ChatMessage,
-    onQuickAction: (String) -> Unit
+    onQuickAction: (String) -> Unit,
+    onRetry: () -> Unit
 ) {
     val isUser = message.sender == MessageSender.USER
 
@@ -292,6 +326,12 @@ private fun AiMessageBubble(
                         style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
                         color = TextPrimary
                     )
+
+                    if (message.isError) {
+                        TextButton(onClick = onRetry, contentPadding = PaddingValues(horizontal = 0.dp)) {
+                            Text("Retry", color = PrimaryTerracotta, fontWeight = FontWeight.Bold)
+                        }
+                    }
 
                     // If anxious or breathing suggestions are made, offer action pills matching Screen 8
                     if (!isUser && message.text.contains("breathing", ignoreCase = true)) {

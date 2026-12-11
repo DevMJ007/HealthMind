@@ -36,9 +36,6 @@ class SettingsRepository(private val context: Context) {
         val THEME = stringPreferencesKey("theme_mode")
         val UNITS = stringPreferencesKey("units")
         val AUTO_SYNC = booleanPreferencesKey("auto_sync")
-        val GOAL_STEPS = floatPreferencesKey("goal_steps")
-        val GOAL_SLEEP = floatPreferencesKey("goal_sleep")
-        val GOAL_HYDRATION = floatPreferencesKey("goal_hydration")
         val NOTIF_SUMMARIES = booleanPreferencesKey("notif_summaries")
         val NOTIF_REMINDERS = booleanPreferencesKey("notif_reminders")
         val NOTIF_GOALS = booleanPreferencesKey("notif_goals")
@@ -57,12 +54,18 @@ class SettingsRepository(private val context: Context) {
         prefs[Keys.AUTO_SYNC] ?: true
     }
 
-    val goals: Flow<HealthGoals> = context.dataStore.data.map { prefs ->
-        HealthGoals(
-            dailySteps = prefs[Keys.GOAL_STEPS] ?: 10000f,
-            sleepHours = prefs[Keys.GOAL_SLEEP] ?: 8f,
-            hydrationMl = prefs[Keys.GOAL_HYDRATION] ?: 2500f
-        )
+    fun goalsForUser(userId: String): Flow<HealthGoals> {
+        val key = userId.ifBlank { "anonymous" }
+        val stepsKey = floatPreferencesKey("goal_steps_$key")
+        val sleepKey = floatPreferencesKey("goal_sleep_$key")
+        val hydrationKey = floatPreferencesKey("goal_hydration_$key")
+        return context.dataStore.data.map { prefs ->
+            HealthGoals(
+                dailySteps = prefs[stepsKey] ?: 10000f,
+                sleepHours = prefs[sleepKey] ?: 8f,
+                hydrationMl = prefs[hydrationKey] ?: 2500f
+            )
+        }
     }
 
     val notificationPrefs: Flow<NotificationPrefs> = context.dataStore.data.map { prefs ->
@@ -86,11 +89,15 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.AUTO_SYNC] = enabled }
     }
 
-    suspend fun setGoals(goals: HealthGoals) {
+    suspend fun setGoals(userId: String, goals: HealthGoals) {
+        val key = userId.ifBlank { "anonymous" }
+        val stepsKey = floatPreferencesKey("goal_steps_$key")
+        val sleepKey = floatPreferencesKey("goal_sleep_$key")
+        val hydrationKey = floatPreferencesKey("goal_hydration_$key")
         context.dataStore.edit {
-            it[Keys.GOAL_STEPS] = goals.dailySteps
-            it[Keys.GOAL_SLEEP] = goals.sleepHours
-            it[Keys.GOAL_HYDRATION] = goals.hydrationMl
+            it[stepsKey] = goals.dailySteps
+            it[sleepKey] = goals.sleepHours
+            it[hydrationKey] = goals.hydrationMl
         }
     }
 

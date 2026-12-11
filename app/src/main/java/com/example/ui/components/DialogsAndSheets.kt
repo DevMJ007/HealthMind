@@ -15,6 +15,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
@@ -35,6 +37,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.domain.model.*
+import com.example.ui.DocumentReviewDraft
 import com.example.ui.theme.*
 import java.text.SimpleDateFormat
 import java.util.*
@@ -207,26 +210,38 @@ fun ManualDataEntryDialog(
 fun DocumentUploadDialog(
     isOpen: Boolean,
     onDismiss: () -> Unit,
-    onUploadAndExtract: (String, String, String) -> Unit
+    isUploading: Boolean,
+    uploadProgress: Float,
+    uploadError: String?,
+    reviewDraft: DocumentReviewDraft?,
+    isSavingReview: Boolean,
+    onUploadAndExtract: (Uri, String, String, String) -> Unit,
+    onCancelUpload: () -> Unit,
+    onConfirmReview: () -> Unit
 ) {
     if (!isOpen) return
 
     val context = LocalContext.current
+    var selectedUri by remember { mutableStateOf<Uri?>(null) }
     var selectedFileName by remember { mutableStateOf<String?>(null) }
     var selectedFileSize by remember { mutableStateOf<String?>(null) }
-    var fileType by remember { mutableStateOf("PDF") }
-    var documentContent by remember { mutableStateOf("") }
-    var isUploading by remember { mutableStateOf(false) }
+    var selectedSizeBytes by remember { mutableLongStateOf(0L) }
+    var selectedMimeType by remember { mutableStateOf("") }
+    var selectedDocumentId by remember { mutableStateOf("") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    val visibleDraft = reviewDraft?.takeIf { it.id == selectedDocumentId || selectedUri == null }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         uri?.let {
             errorMessage = null
-            var name = "Medical_Report.pdf"
+            var name = "Medical_Report"
             var sizeBytes = 0L
             try {
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
                 context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
                     val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
@@ -239,29 +254,22 @@ fun DocumentUploadDialog(
                 Log.w("DocumentUpload", "Error reading file meta: ${e.message}")
             }
 
+            val resolvedMimeType = context.contentResolver.getType(uri)
+            val mimeType = resolvedMimeType?.takeUnless { it == "application/octet-stream" } ?: when {
+                name.endsWith(".pdf", true) -> "application/pdf"
+                name.endsWith(".jpg", true) || name.endsWith(".jpeg", true) -> "image/jpeg"
+                name.endsWith(".png", true) -> "image/png"
+                name.endsWith(".docx", true) -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                name.endsWith(".doc", true) -> "application/msword"
+                name.endsWith(".txt", true) -> "text/plain"
+                else -> "application/octet-stream"
+            }
+            selectedUri = uri
             selectedFileName = name
+            selectedDocumentId = UUID.randomUUID().toString()
+            selectedMimeType = mimeType
+            selectedSizeBytes = sizeBytes
             selectedFileSize = if (sizeBytes > 0) "${sizeBytes / 1024} KB" else "Unknown size"
-            fileType = when {
-                name.endsWith(".pdf", true) -> "PDF"
-                name.endsWith(".jpg", true) || name.endsWith(".jpeg", true) -> "JPG"
-                name.endsWith(".png", true) -> "PNG"
-                name.endsWith(".doc", true) || name.endsWith(".docx", true) -> "DOC"
-                else -> "FILE"
-            }
-
-            try {
-                val lowerName = name.lowercase(Locale.US)
-                if (lowerName.endsWith(".txt")) {
-                    val inputStream = context.contentResolver.openInputStream(uri)
-                    val text = inputStream?.bufferedReader()?.use { it.readText() } ?: ""
-                    documentContent = text.ifBlank { "Clinical Document ($name)" }
-                } else {
-                    documentContent = "Clinical Document Report ($name): Successfully selected image/document file for AI extraction and secure storage."
-                }
-            } catch (e: Exception) {
-                Log.w("DocumentUpload", "Read error: ${e.message}")
-                documentContent = "Selected file: $name (Processed successfully for biomarker extraction)."
-            }
         }
     }
 
@@ -275,9 +283,9 @@ fun DocumentUploadDialog(
             )
         },
         text = {
-            Column(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState())) {
                 Text(
-                    text = "Select a medical report from Android Files (PDF, JPG, PNG, DOC, DOCX) for secure storage and AI biomarker analysis.",
+                    text = "Choose a report from Android Files. The selected file is uploaded to your private Firebase account before analysis.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
@@ -307,7 +315,7 @@ fun DocumentUploadDialog(
                     Text(selectedFileName ?: "Browse Android Files", fontWeight = FontWeight.Bold)
                 }
 
-                if (selectedFileName != null) {
+                if (selectedFileName != null || visibleDraft != null) {
                     Spacer(modifier = Modifier.height(12.dp))
                     Card(
                         colors = CardDefaults.cardColors(containerColor = WarmBackground),
@@ -316,13 +324,13 @@ fun DocumentUploadDialog(
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
                             Text(
-                                text = "Selected: $selectedFileName",
+                                text = "Selected: ${selectedFileName ?: visibleDraft?.fileName}",
                                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
                                 color = TextPrimary
                             )
                             Spacer(modifier = Modifier.height(2.dp))
                             Text(
-                                text = "Type: $fileType • Size: ${selectedFileSize ?: "N/A"} • Ready",
+                                text = "Type: ${selectedMimeType.ifBlank { visibleDraft?.mimeType ?: "Unknown" }} • Size: ${selectedFileSize ?: visibleDraft?.fileSizeBytes?.let { "${it / 1024} KB" } ?: "N/A"}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
                             )
@@ -330,36 +338,87 @@ fun DocumentUploadDialog(
                     }
                 }
 
-                if (errorMessage != null) {
+                if (isUploading) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    LinearProgressIndicator(
+                        progress = { uploadProgress.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = PrimaryTerracotta
+                    )
+                    Text("Uploading ${(uploadProgress * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                }
+
+                if (visibleDraft != null) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(visibleDraft.analysis.summary, style = MaterialTheme.typography.bodySmall, color = TextPrimary)
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text(text = errorMessage!!, color = HealthDanger, style = MaterialTheme.typography.bodySmall)
+                    if (visibleDraft.analysis.biomarkers.isEmpty()) {
+                        Text("No structured values were extracted. You can save the report to history without adding health records.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                    } else {
+                        Text("Review extracted values", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold), color = TextPrimary)
+                        visibleDraft.analysis.biomarkers.forEach { biomarker ->
+                            Text(
+                                text = buildString {
+                                    append(biomarker.name)
+                                    append(": ")
+                                    append(biomarker.value)
+                                    biomarker.secondaryValue?.let { append(" / $it") }
+                                    append(" ${biomarker.unit}")
+                                    biomarker.referenceRange?.let { append(" · reference: $it") }
+                                    biomarker.collectionDate?.let { append(" · date: $it") }
+                                    biomarker.confidence?.let { append(" · extraction confidence: ${(it * 100).toInt()}%") }
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary,
+                                modifier = Modifier.padding(top = 6.dp)
+                            )
+                        }
+                        Text("Values are saved to health records only after you confirm this review.", style = MaterialTheme.typography.labelSmall, color = TextTertiary, modifier = Modifier.padding(top = 8.dp))
+                    }
+                }
+
+                val visibleError = uploadError ?: errorMessage
+                if (visibleError != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(text = visibleError, color = HealthDanger, style = MaterialTheme.typography.bodySmall)
                 }
             }
         },
         confirmButton = {
             Button(
                 onClick = {
-                    if (selectedFileName == null) {
+                    if (visibleDraft != null) {
+                        onConfirmReview()
+                    } else if (selectedUri == null || selectedFileName == null) {
                         errorMessage = "Please select a file first using Browse Android Files."
                         return@Button
+                    } else if (selectedMimeType !in setOf(
+                            "application/pdf", "image/jpeg", "image/png", "application/msword",
+                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "text/plain"
+                        )) {
+                        errorMessage = "Choose a PDF, JPG, PNG, DOC, DOCX or TXT report."
+                        return@Button
                     }
-                    isUploading = true
-                    onUploadAndExtract(selectedFileName!!, fileType, documentContent)
+                    else {
+                        onUploadAndExtract(selectedUri!!, selectedDocumentId, selectedFileName!!, selectedMimeType)
+                    }
                 },
-                enabled = selectedFileName != null && !isUploading,
+                enabled = visibleDraft != null && !isSavingReview || selectedUri != null && !isUploading && !isSavingReview,
                 colors = ButtonDefaults.buttonColors(containerColor = PrimaryTerracotta),
                 modifier = Modifier.testTag("extract_document_button")
             ) {
-                if (isUploading) {
+                if (isUploading || isSavingReview) {
                     CircularProgressIndicator(color = WarmSurface, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                } else if (visibleDraft != null) {
+                    Text(if (visibleDraft.analysis.biomarkers.isEmpty()) "Save Report to History" else "Confirm & Save Values", color = WarmSurface, fontWeight = FontWeight.Bold)
                 } else {
-                    Text("Upload & Extract Biomarkers", color = WarmSurface, fontWeight = FontWeight.Bold)
+                    Text("Upload & Analyze Report", color = WarmSurface, fontWeight = FontWeight.Bold)
                 }
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel", color = TextSecondary)
+            TextButton(onClick = if (isUploading) onCancelUpload else onDismiss) {
+                Text(if (isUploading) "Cancel upload" else "Close", color = TextSecondary)
             }
         }
     )

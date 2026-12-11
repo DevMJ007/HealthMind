@@ -7,18 +7,14 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------------
-    // users/{uid} and all nested collections (health_records,
-    // emergency_contacts): only the owning authenticated user has
-    // access. Isolation is enforced by the rule, not the UI.
+    // User profiles and every nested user-owned collection (including
+    // health records, goals, report metadata, and chat history) are
+    // isolated to the authenticated owner.
     // ---------------------------------------------------------------
     match /users/{userId} {
       allow read, write: if isSignedIn() && request.auth.uid == userId;
 
-      match /health_records/{recordId} {
-        allow read, write: if isSignedIn() && request.auth.uid == userId;
-      }
-
-      match /emergency_contacts/{contactId} {
+      match /{nestedDocument=**} {
         allow read, write: if isSignedIn() && request.auth.uid == userId;
       }
     }

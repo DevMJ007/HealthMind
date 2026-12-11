@@ -296,7 +296,7 @@ fun HourlyBarChart(
                     modifier = Modifier
                         .weight(1f)
                         .padding(horizontal = 2.dp)
-                        .fillMaxHeight(fraction.coerceIn(0.08f, 1f))
+                        .fillMaxHeight(fraction.coerceIn(0f, 1f))
                         .clip(RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp))
                         .background(barColor)
                 )

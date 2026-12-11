@@ -1,0 +1,15 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /users/{userId}/medical_documents/{documentPath=**} {
+      function owner() {
+        return request.auth != null && request.auth.uid == userId;
+      }
+
+      allow read, delete: if owner();
+      allow create, update: if owner()
+        && request.resource.size <= 20 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|image/jpeg|image/png|application/msword|application/vnd.openxmlformats-officedocument.wordprocessingml.document|text/plain');
+    }
+  }
+}

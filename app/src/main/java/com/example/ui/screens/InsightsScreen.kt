@@ -1,5 +1,10 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -12,12 +17,14 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -27,6 +34,9 @@ import com.example.ui.HealthMindViewModel
 import com.example.ui.components.FloatingSosTriggerButton
 import com.example.ui.theme.*
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun InsightsScreen(
@@ -36,6 +46,43 @@ fun InsightsScreen(
     val uiState by viewModel.uiState.collectAsState()
     var selectedReportType by remember { mutableStateOf("Weekly") }
     var feedbackSubmitted by remember { mutableStateOf(false) }
+    var documentToDelete by remember { mutableStateOf<UploadedDocument?>(null) }
+    var deletingDocumentId by remember { mutableStateOf<String?>(null) }
+    var pendingDownloadDocument by remember { mutableStateOf<UploadedDocument?>(null) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val downloadDestinationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { destination: Uri? ->
+        val document = pendingDownloadDocument
+        if (destination != null && document != null) {
+            viewModel.downloadMedicalDocument(document) { source, error ->
+                if (source == null) {
+                    Toast.makeText(context, error ?: "Could not download report.", Toast.LENGTH_LONG).show()
+                } else {
+                    scope.launch {
+                        val result = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val input = context.contentResolver.openInputStream(source)
+                                    ?: throw IllegalStateException("Could not read the downloaded report.")
+                                val output = context.contentResolver.openOutputStream(destination, "w")
+                                    ?: throw IllegalStateException("Could not write the selected download location.")
+                                input.use { sourceStream -> output.use { targetStream -> sourceStream.copyTo(targetStream) } }
+                            }
+                        }
+                        Toast.makeText(
+                            context,
+                            if (result.isSuccess) "Report downloaded." else result.exceptionOrNull()?.message ?: "Report download failed.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+                pendingDownloadDocument = null
+            }
+        } else {
+            pendingDownloadDocument = null
+        }
+    }
 
     Box(modifier = modifier.fillMaxSize().background(WarmBackground)) {
         LazyColumn(
@@ -331,7 +378,7 @@ fun InsightsScreen(
             if (uiState.documents.isEmpty()) {
                 item {
                     Text(
-                        text = "No documents imported yet. Tap 'Upload' to extract lab panels.",
+                        text = "No medical reports uploaded yet. Tap 'Upload' to select a report from Android Files.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
@@ -348,10 +395,23 @@ fun InsightsScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(14.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column {
+                            Column(
+                                modifier = Modifier.weight(1f).clickable {
+                                    viewModel.downloadMedicalDocument(doc) { uri, error ->
+                                        if (uri == null) {
+                                            Toast.makeText(context, error ?: "Could not open report.", Toast.LENGTH_LONG).show()
+                                        } else {
+                                            val intent = Intent(Intent.ACTION_VIEW)
+                                                .setDataAndType(uri, doc.fileType)
+                                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            runCatching { context.startActivity(intent) }
+                                                .onFailure { Toast.makeText(context, "No app can preview this file type.", Toast.LENGTH_LONG).show() }
+                                        }
+                                    }
+                                }
+                            ) {
                                 Text(
                                     text = doc.fileName,
                                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
@@ -362,17 +422,37 @@ fun InsightsScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = TextSecondary
                                 )
-                            }
-                            Surface(
-                                color = PrimaryLight.copy(alpha = 0.2f),
-                                shape = RoundedCornerShape(6.dp)
-                            ) {
                                 Text(
-                                    text = doc.fileType,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                    color = PrimaryTerracotta,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    text = if (doc.reviewStatus == "verified") "Reviewed values" else "Review pending",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (doc.reviewStatus == "verified") HealthSuccess else TextTertiary
                                 )
+                            }
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                IconButton(onClick = {
+                                    viewModel.downloadMedicalDocument(doc) { uri, error ->
+                                        if (uri == null) {
+                                            Toast.makeText(context, error ?: "Could not open report.", Toast.LENGTH_LONG).show()
+                                        } else {
+                                            val intent = Intent(Intent.ACTION_VIEW)
+                                                .setDataAndType(uri, doc.fileType)
+                                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            runCatching { context.startActivity(intent) }
+                                                .onFailure { Toast.makeText(context, "No app can preview this file type.", Toast.LENGTH_LONG).show() }
+                                        }
+                                    }
+                                }) {
+                                    Icon(Icons.Default.OpenInNew, contentDescription = "Open ${doc.fileName}", tint = PrimaryTerracotta)
+                                }
+                                IconButton(onClick = {
+                                    pendingDownloadDocument = doc
+                                    downloadDestinationLauncher.launch(doc.fileName)
+                                }) {
+                                    Icon(Icons.Default.FileDownload, contentDescription = "Download ${doc.fileName}", tint = PrimaryTerracotta)
+                                }
+                                IconButton(onClick = { documentToDelete = doc }) {
+                                    Icon(Icons.Default.DeleteOutline, contentDescription = "Delete ${doc.fileName}", tint = HealthDanger)
+                                }
                             }
                         }
                     }
@@ -409,6 +489,33 @@ fun InsightsScreen(
                     }
                 }
             }
+        }
+
+        documentToDelete?.let { document ->
+            AlertDialog(
+                onDismissRequest = { if (deletingDocumentId == null) documentToDelete = null },
+                title = { Text("Delete medical report?") },
+                text = { Text("${document.fileName} and its reviewed extracted values will be removed from your account.") },
+                confirmButton = {
+                    TextButton(
+                        enabled = deletingDocumentId == null,
+                        onClick = {
+                            deletingDocumentId = document.id
+                            viewModel.deleteMedicalDocument(document) { success, message ->
+                                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                                deletingDocumentId = null
+                                if (success) documentToDelete = null
+                            }
+                        }
+                    ) {
+                        if (deletingDocumentId == document.id) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        else Text("Delete", color = HealthDanger)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { documentToDelete = null }, enabled = deletingDocumentId == null) { Text("Cancel") }
+                }
+            )
         }
 
         // Floating SOS Action Button

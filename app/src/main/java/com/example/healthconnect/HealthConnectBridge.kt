@@ -9,6 +9,8 @@ import android.util.Log
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.*
+import androidx.health.connect.client.request.AggregateRequest
+import androidx.health.connect.client.request.AggregateGroupByPeriodRequest
 import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
 import com.example.domain.model.DataSource
@@ -19,6 +21,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.Period
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -182,13 +187,16 @@ class HealthConnectBridge(private val context: Context) {
                 else -> {}
             }
         }
+        if (HealthMetricType.STEPS in types) {
+            permissions.add(HealthPermission.PERMISSION_READ_HEALTH_DATA_HISTORY)
+        }
         return permissions
     }
 
     fun categoriesFromGrantedPermissions(granted: Set<String>): Set<HealthMetricType> {
         val mapped = mutableSetOf<HealthMetricType>()
         for (type in DEFAULT_SYNC_CATEGORIES) {
-            val required = getRequiredHealthPermissions(setOf(type))
+            val required = getRecordReadPermissions(type)
             if (required.isNotEmpty() && granted.containsAll(required)) {
                 mapped.add(type)
             }
@@ -287,11 +295,24 @@ class HealthConnectBridge(private val context: Context) {
         try {
             val zone = ZoneId.systemDefault()
             val endTime = Instant.now()
-            val startTime = endTime.minus(30, ChronoUnit.DAYS)
+            val today = LocalDate.now(zone)
+            val historyGranted = HealthPermission.PERMISSION_READ_HEALTH_DATA_HISTORY in
+                client.permissionController.getGrantedPermissions()
+            val startDate = if (historyGranted) {
+                today.withDayOfMonth(1).minusDays(1)
+            } else {
+                today.minusDays(29)
+            }
+            val startTime = startDate.atStartOfDay(zone).toInstant()
             val timeFilter = TimeRangeFilter.between(startTime, endTime)
 
             if (grantedCategories.contains(HealthMetricType.STEPS)) {
-                readSteps(client, timeFilter, records)
+                readSteps(
+                    client,
+                    startDate.atStartOfDay(),
+                    LocalDateTime.now(zone),
+                    records
+                )
             }
             if (grantedCategories.contains(HealthMetricType.HEART_RATE)) {
                 readHeartRate(client, timeFilter, records)
@@ -336,6 +357,10 @@ class HealthConnectBridge(private val context: Context) {
             HealthSyncResult(
                 outcome = outcome,
                 records = records,
+                grantedCategories = grantedCategories,
+                stepRangeStartTime = startTime.toEpochMilli().takeIf {
+                    HealthMetricType.STEPS in grantedCategories
+                },
                 message = message,
                 lastSuccessfulSyncTime = successTime,
                 lastAttemptTime = attemptTime
@@ -373,33 +398,48 @@ class HealthConnectBridge(private val context: Context) {
         val startOfDay = ZonedDateTime.now(zone).truncatedTo(ChronoUnit.DAYS).toInstant()
         val end = Instant.now()
         val timeFilter = TimeRangeFilter.between(startOfDay, end)
-        val records = mutableListOf<HealthRecord>()
         try {
-            readSteps(client, timeFilter, records)
+            client.aggregate(
+                AggregateRequest(
+                    metrics = setOf(StepsRecord.COUNT_TOTAL),
+                    timeRangeFilter = timeFilter
+                )
+            )[StepsRecord.COUNT_TOTAL] ?: 0L
         } catch (e: Exception) {
             Log.w(TAG, "Today's steps read failed: ${e.message}")
+            0L
         }
-        records.sumOf { it.value.toLong() }
     }
 
     private suspend fun readSteps(
         client: HealthConnectClient,
-        timeFilter: TimeRangeFilter,
+        startTime: LocalDateTime,
+        endTime: LocalDateTime,
         out: MutableList<HealthRecord>
     ) {
-        val response = client.readRecords(
-            ReadRecordsRequest(recordType = StepsRecord::class, timeRangeFilter = timeFilter)
+        val dailyTotals = client.aggregateGroupByPeriod(
+            AggregateGroupByPeriodRequest(
+                metrics = setOf(StepsRecord.COUNT_TOTAL),
+                timeRangeFilter = TimeRangeFilter.between(startTime, endTime),
+                timeRangeSlicer = Period.ofDays(1)
+            )
         )
-        for (record in response.records) {
+        for (bucket in dailyTotals) {
+            val total = bucket.result[StepsRecord.COUNT_TOTAL] ?: continue
+            if (total <= 0L) continue
+            val dayStart = bucket.startTime.atZone(ZoneId.systemDefault())
+                .toLocalDate()
+                .atStartOfDay(ZoneId.systemDefault())
+                .toInstant()
             out.add(
                 HealthRecord(
-                    id = "hc_step_${record.metadata.id.ifEmpty { UUID.randomUUID().toString() }}",
+                    id = "hc_steps_day_${dayStart.toEpochMilli()}",
                     type = HealthMetricType.STEPS,
-                    value = record.count.toDouble(),
+                    value = total.toDouble(),
                     unit = "steps",
-                    timestamp = record.startTime.toEpochMilli(),
+                    timestamp = dayStart.toEpochMilli(),
                     source = DataSource.HEALTH_CONNECT,
-                    note = "Health Connect steps"
+                    note = "Health Connect daily aggregate"
                 )
             )
         }
@@ -410,10 +450,7 @@ class HealthConnectBridge(private val context: Context) {
         timeFilter: TimeRangeFilter,
         out: MutableList<HealthRecord>
     ) {
-        val response = client.readRecords(
-            ReadRecordsRequest(recordType = HeartRateRecord::class, timeRangeFilter = timeFilter)
-        )
-        for (record in response.records) {
+        for (record in readAllRecords(client, HeartRateRecord::class, timeFilter)) {
             val bpm = record.samples.firstOrNull()?.beatsPerMinute?.toDouble() ?: continue
             out.add(
                 HealthRecord(
@@ -423,7 +460,7 @@ class HealthConnectBridge(private val context: Context) {
                     unit = "bpm",
                     timestamp = record.startTime.toEpochMilli(),
                     source = DataSource.HEALTH_CONNECT,
-                    note = "Health Connect pulse"
+                    note = record.metadata.dataOrigin.packageName
                 )
             )
         }
@@ -434,11 +471,14 @@ class HealthConnectBridge(private val context: Context) {
         timeFilter: TimeRangeFilter,
         out: MutableList<HealthRecord>
     ) {
-        val response = client.readRecords(
-            ReadRecordsRequest(recordType = SleepSessionRecord::class, timeRangeFilter = timeFilter)
-        )
-        for (record in response.records) {
+        for (record in readAllRecords(client, SleepSessionRecord::class, timeFilter)) {
             val durationMinutes = ChronoUnit.MINUTES.between(record.startTime, record.endTime)
+            val stageMinutes = record.stages.groupBy { it.stage }.mapValues { (_, stages) ->
+                stages.sumOf { ChronoUnit.MINUTES.between(it.startTime, it.endTime) }
+            }
+            val stageDetails = stageMinutes.entries.joinToString(";") { (stage, minutes) ->
+                "stage_${stage}_minutes=$minutes"
+            }
             out.add(
                 HealthRecord(
                     id = "hc_sleep_${record.metadata.id.ifEmpty { UUID.randomUUID().toString() }}",
@@ -447,7 +487,11 @@ class HealthConnectBridge(private val context: Context) {
                     unit = "hrs",
                     timestamp = record.startTime.toEpochMilli(),
                     source = DataSource.HEALTH_CONNECT,
-                    note = record.title ?: "Sleep session"
+                    note = listOfNotNull(
+                        "source=${record.metadata.dataOrigin.packageName}",
+                        record.title?.let { "title=$it" },
+                        stageDetails.takeIf { it.isNotBlank() }
+                    ).joinToString(";").ifBlank { "Sleep session" }
                 )
             )
         }
@@ -458,10 +502,7 @@ class HealthConnectBridge(private val context: Context) {
         timeFilter: TimeRangeFilter,
         out: MutableList<HealthRecord>
     ) {
-        val response = client.readRecords(
-            ReadRecordsRequest(recordType = WeightRecord::class, timeRangeFilter = timeFilter)
-        )
-        for (record in response.records) {
+        for (record in readAllRecords(client, WeightRecord::class, timeFilter)) {
             out.add(
                 HealthRecord(
                     id = "hc_weight_${record.metadata.id.ifEmpty { UUID.randomUUID().toString() }}",
@@ -470,7 +511,7 @@ class HealthConnectBridge(private val context: Context) {
                     unit = "kg",
                     timestamp = record.time.toEpochMilli(),
                     source = DataSource.HEALTH_CONNECT,
-                    note = "Body measurement"
+                    note = record.metadata.dataOrigin.packageName
                 )
             )
         }
@@ -481,10 +522,7 @@ class HealthConnectBridge(private val context: Context) {
         timeFilter: TimeRangeFilter,
         out: MutableList<HealthRecord>
     ) {
-        val response = client.readRecords(
-            ReadRecordsRequest(recordType = BloodPressureRecord::class, timeRangeFilter = timeFilter)
-        )
-        for (record in response.records) {
+        for (record in readAllRecords(client, BloodPressureRecord::class, timeFilter)) {
             out.add(
                 HealthRecord(
                     id = "hc_bp_${record.metadata.id.ifEmpty { UUID.randomUUID().toString() }}",
@@ -493,7 +531,8 @@ class HealthConnectBridge(private val context: Context) {
                     secondaryValue = record.diastolic.inMillimetersOfMercury,
                     unit = "mmHg",
                     timestamp = record.time.toEpochMilli(),
-                    source = DataSource.HEALTH_CONNECT
+                    source = DataSource.HEALTH_CONNECT,
+                    note = record.metadata.dataOrigin.packageName
                 )
             )
         }
@@ -556,10 +595,7 @@ class HealthConnectBridge(private val context: Context) {
         timeFilter: TimeRangeFilter,
         out: MutableList<HealthRecord>
     ) {
-        val response = client.readRecords(
-            ReadRecordsRequest(recordType = BloodGlucoseRecord::class, timeRangeFilter = timeFilter)
-        )
-        for (record in response.records) {
+        for (record in readAllRecords(client, BloodGlucoseRecord::class, timeFilter)) {
             out.add(
                 HealthRecord(
                     id = "hc_glu_${record.metadata.id.ifEmpty { UUID.randomUUID().toString() }}",
@@ -568,7 +604,7 @@ class HealthConnectBridge(private val context: Context) {
                     unit = "mg/dL",
                     timestamp = record.time.toEpochMilli(),
                     source = DataSource.HEALTH_CONNECT,
-                    note = "Blood glucose"
+                    note = record.metadata.dataOrigin.packageName
                 )
             )
         }
@@ -579,10 +615,7 @@ class HealthConnectBridge(private val context: Context) {
         timeFilter: TimeRangeFilter,
         out: MutableList<HealthRecord>
     ) {
-        val response = client.readRecords(
-            ReadRecordsRequest(recordType = OxygenSaturationRecord::class, timeRangeFilter = timeFilter)
-        )
-        for (record in response.records) {
+        for (record in readAllRecords(client, OxygenSaturationRecord::class, timeFilter)) {
             out.add(
                 HealthRecord(
                     id = "hc_spo2_${record.metadata.id.ifEmpty { UUID.randomUUID().toString() }}",
@@ -591,7 +624,7 @@ class HealthConnectBridge(private val context: Context) {
                     unit = "%",
                     timestamp = record.time.toEpochMilli(),
                     source = DataSource.HEALTH_CONNECT,
-                    note = "Oxygen saturation"
+                    note = record.metadata.dataOrigin.packageName
                 )
             )
         }
@@ -602,10 +635,7 @@ class HealthConnectBridge(private val context: Context) {
         timeFilter: TimeRangeFilter,
         out: MutableList<HealthRecord>
     ) {
-        val response = client.readRecords(
-            ReadRecordsRequest(recordType = ActiveCaloriesBurnedRecord::class, timeRangeFilter = timeFilter)
-        )
-        for (record in response.records) {
+        for (record in readAllRecords(client, ActiveCaloriesBurnedRecord::class, timeFilter)) {
             out.add(
                 HealthRecord(
                     id = "hc_cal_${record.metadata.id.ifEmpty { UUID.randomUUID().toString() }}",
@@ -614,9 +644,43 @@ class HealthConnectBridge(private val context: Context) {
                     unit = "kcal",
                     timestamp = record.startTime.toEpochMilli(),
                     source = DataSource.HEALTH_CONNECT,
-                    note = "Active calories burned"
+                    note = record.metadata.dataOrigin.packageName
                 )
             )
         }
+    }
+
+    private fun getRecordReadPermissions(type: HealthMetricType): Set<String> = when (type) {
+        HealthMetricType.STEPS -> setOf(HealthPermission.getReadPermission(StepsRecord::class))
+        HealthMetricType.HEART_RATE -> setOf(HealthPermission.getReadPermission(HeartRateRecord::class))
+        HealthMetricType.SLEEP -> setOf(HealthPermission.getReadPermission(SleepSessionRecord::class))
+        HealthMetricType.WEIGHT -> setOf(HealthPermission.getReadPermission(WeightRecord::class))
+        HealthMetricType.BLOOD_PRESSURE -> setOf(HealthPermission.getReadPermission(BloodPressureRecord::class))
+        HealthMetricType.BLOOD_GLUCOSE -> setOf(HealthPermission.getReadPermission(BloodGlucoseRecord::class))
+        HealthMetricType.SPO2 -> setOf(HealthPermission.getReadPermission(OxygenSaturationRecord::class))
+        HealthMetricType.CALORIES -> setOf(HealthPermission.getReadPermission(ActiveCaloriesBurnedRecord::class))
+        else -> emptySet()
+    }
+
+    private suspend fun <T : Record> readAllRecords(
+        client: HealthConnectClient,
+        recordType: kotlin.reflect.KClass<T>,
+        timeFilter: TimeRangeFilter
+    ): List<T> {
+        val allRecords = mutableListOf<T>()
+        val seenTokens = mutableSetOf<String>()
+        var pageToken: String? = null
+        do {
+            val response = client.readRecords(
+                ReadRecordsRequest(
+                    recordType = recordType,
+                    timeRangeFilter = timeFilter,
+                    pageToken = pageToken
+                )
+            )
+            allRecords.addAll(response.records)
+            pageToken = response.pageToken?.takeIf { it.isNotEmpty() && seenTokens.add(it) }
+        } while (pageToken != null)
+        return allRecords
     }
 }

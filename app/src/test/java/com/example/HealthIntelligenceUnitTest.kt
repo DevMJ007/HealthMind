@@ -75,7 +75,7 @@ class HealthIntelligenceUnitTest {
         assertEquals("Weekly", report.type)
         assertTrue(report.positiveChanges.isNotEmpty())
         assertTrue(report.actionSteps.isNotEmpty())
-        assertTrue(report.evidenceSources.isNotEmpty())
+        assertTrue(report.evidenceSources.isEmpty())
         assertTrue(report.confidenceLevel.isNotEmpty())
     }
 }

@@ -293,9 +293,16 @@ fun HealthMindApp(
         DocumentUploadDialog(
             isOpen = uiState.isDocumentUploadOpen,
             onDismiss = { viewModel.setDocumentUploadOpen(false) },
-            onUploadAndExtract = { fileName, fileType, content ->
-                viewModel.uploadDocumentAndExtract(fileName, fileType, content)
-            }
+            isUploading = uiState.isDocumentUploading,
+            uploadProgress = uiState.documentUploadProgress,
+            uploadError = uiState.documentUploadError,
+            reviewDraft = uiState.documentDraft,
+            isSavingReview = uiState.isSavingDocumentReview,
+            onUploadAndExtract = { uri, documentId, fileName, mimeType ->
+                viewModel.uploadDocumentAndExtract(uri, documentId, fileName, mimeType)
+            },
+            onCancelUpload = { viewModel.cancelDocumentUpload() },
+            onConfirmReview = { viewModel.confirmDocumentReview() }
         )
 
         // Health Connect Setup & Permission Authorization Dialog

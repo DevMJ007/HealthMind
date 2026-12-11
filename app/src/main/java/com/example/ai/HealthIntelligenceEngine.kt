@@ -1,13 +1,19 @@
 package com.example.ai
 
 import com.example.domain.model.*
+import com.google.firebase.Firebase
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.GenerativeBackend
+import com.google.firebase.ai.type.content
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.*
 import kotlin.math.abs
 
@@ -29,7 +35,29 @@ data class ChatMessage(
     val timestamp: Long = System.currentTimeMillis(),
     val sources: List<MedicalEvidence> = emptyList(),
     val isSafetyVerified: Boolean = true,
-    val shapAttributions: List<Pair<String, Double>> = emptyList()
+    val shapAttributions: List<Pair<String, Double>> = emptyList(),
+    val isError: Boolean = false
+)
+
+data class ExtractedBiomarker(
+    val name: String,
+    val value: Double,
+    val secondaryValue: Double? = null,
+    val unit: String,
+    val referenceRange: String? = null,
+    val collectionDate: String? = null,
+    val confidence: Double? = null
+)
+
+data class DocumentExtractionResult(
+    val summary: String,
+    val biomarkers: List<ExtractedBiomarker>
+)
+
+data class ChatSessionSummary(
+    val id: String,
+    val title: String,
+    val updatedAt: Long
 )
 
 enum class MessageSender {
@@ -118,207 +146,180 @@ object MedicalKnowledgeBase {
     }
 }
 
-class HealthIntelligenceEngine(private val apiKey: String = "") {
+class HealthIntelligenceEngine {
+    private val model by lazy {
+        Firebase.ai(backend = GenerativeBackend.googleAI())
+            .generativeModel("gemini-3.8-flash")
+    }
 
     suspend fun answerHealthQuery(
         userQuery: String,
         userBaselines: List<PersonalBaseline>,
-        recentRecords: List<HealthRecord>
+        recentRecords: List<HealthRecord>,
+        conversationHistory: List<ChatMessage> = emptyList()
     ): ChatMessage = withContext(Dispatchers.IO) {
-        val lowerQ = userQuery.trim().lowercase(Locale.ROOT)
-        if (lowerQ in listOf("hi", "hello", "hey", "good morning", "good afternoon", "good evening", "greetings", "sup", "howdy", "hiya")) {
-            return@withContext ChatMessage(
-                sender = MessageSender.AI_ASSISTANT,
-                text = "Hello! I am HealthMind AI, your personal health intelligence assistant. How can I help you with your health records, activity, sleep, or wellness questions today?",
-                isSafetyVerified = true
-            )
+        require(userQuery.isNotBlank() && userQuery.length <= 2_000) { "Enter a question under 2,000 characters." }
+        val context = buildRelevantHealthContext(userQuery, userBaselines, recentRecords)
+        val conversation = conversationHistory.takeLast(10).joinToString("\n") { message ->
+            val role = if (message.sender == MessageSender.USER) "User" else "Assistant"
+            "$role: ${message.text.take(2_000)}"
         }
+        val prompt = """
+You are HealthMind AI, a conversational wellness assistant. Answer the user's actual question naturally and concisely. A greeting should receive a short, friendly greeting.
 
-        val retrievedArticles = MedicalKnowledgeBase.search(userQuery)
-        val sources = retrievedArticles.take(3).map {
-            MedicalEvidence(
-                sourceName = it.organization,
-                title = it.title,
-                year = it.year,
-                excerpt = it.summary,
-                credibility = it.evidenceLevel
-            )
-        }
+Use only the supplied health context for claims about this user's measurements. If it does not contain the requested data, say that the data is unavailable; never estimate or invent it. Do not invent citations or attribute guidance to an organization unless a source was supplied. This is informational wellness support, not diagnosis or a replacement for professional medical care. Be clear about uncertainty and recommend urgent professional care for severe or concerning symptoms.
 
-        // Prepare baseline context
-        val baselineContext = userBaselines.joinToString("; ") {
-            "${it.metricType.displayName}: ${String.format(Locale.US, "%.1f", it.averageValue)} ${it.metricType.unit} (${it.status})"
-        }
+Relevant user health context (may be empty):
+$context
 
-        // Calculate explainable AI (SHAP-inspired feature attribution)
-        val shapAttributions = calculateExplainableAttributions(userQuery, userBaselines)
+Recent conversation (may be empty):
+$conversation
 
-        // If Gemini API is configured, call it; otherwise generate real-time conversational synthesis
-        val aiResponseText = if (apiKey.isNotEmpty() && apiKey != "MY_GEMINI_API_KEY") {
-            try {
-                callGeminiRest(userQuery, baselineContext, retrievedArticles)
-            } catch (e: Exception) {
-                generateRealTimeConversationalAiResponse(userQuery, userBaselines, recentRecords, retrievedArticles)
-            }
-        } else {
-            generateRealTimeConversationalAiResponse(userQuery, userBaselines, recentRecords, retrievedArticles)
-        }
-
-        // Apply AI Safety verification filter
-        val safeText = applySafetyVerification(aiResponseText)
-
+User question:
+${userQuery.trim()}
+        """.trimIndent()
+        val response = withTimeout(60_000L) { model.generateContent(prompt) }
+        val text = response.text?.trim().orEmpty()
+        if (text.isBlank()) throw IllegalStateException("The AI service returned an empty response.")
         ChatMessage(
             sender = MessageSender.AI_ASSISTANT,
-            text = safeText,
-            sources = sources,
-            isSafetyVerified = true,
-            shapAttributions = shapAttributions
+            text = text,
+            sources = emptyList(),
+            isSafetyVerified = false,
+            shapAttributions = emptyList()
         )
     }
 
-    private fun calculateExplainableAttributions(query: String, baselines: List<PersonalBaseline>): List<Pair<String, Double>> {
-        if (baselines.isEmpty()) return emptyList()
-        val totalSamples = baselines.sumOf { it.sampleCount.coerceAtLeast(1) }.toDouble()
+    suspend fun extractDocument(
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray,
+        extractedText: String? = null
+    ): DocumentExtractionResult = withContext(Dispatchers.IO) {
+        require(bytes.isNotEmpty()) { "The selected medical report is empty." }
+        val prompt = """
+Read this user's medical report and return only one JSON object with this shape:
+{"summary":"plain-language summary","biomarkers":[{"name":"exact biomarker name","value":number,"secondaryValue":number|null,"unit":"unit printed in report","referenceRange":"range printed or null","collectionDate":"YYYY-MM-DD printed in report or null","confidence":number from 0 to 1|null}]}
 
-        val ranked = baselines
-            .sortedByDescending { it.sampleCount }
-            .map { base ->
-                val direction = when (base.status) {
-                    MetricStatus.NEEDS_ATTENTION -> -1.0
-                    MetricStatus.CHANGING -> -0.5
-                    else -> 1.0
-                }
-                val weight = base.sampleCount.coerceAtLeast(1) / totalSamples
-                "${base.metricType.displayName} (${base.status.name.lowercase().replace('_', ' ')})" to (direction * weight)
+Extract only values that are visibly present. Never infer a missing value, unit, date, reference range, diagnosis, or result. For blood pressure, use systolic as value and diastolic as secondaryValue. Do not convert units. Keep the summary descriptive, not diagnostic. If no result is readable, return an empty biomarkers array and explain that in summary. File name: $fileName.
+${extractedText?.let { "\nActual text extracted from the selected document:\n$it" }.orEmpty()}
+        """.trimIndent()
+        val content = if (extractedText == null) {
+            content {
+                text(prompt)
+                inlineData(bytes, mimeType)
             }
-
-        return ranked.take(4)
+        } else {
+            content { text(prompt) }
+        }
+        val response = withTimeout(60_000L) { model.generateContent(content) }
+        val responseText = response.text?.trim().orEmpty()
+        val jsonStart = responseText.indexOf('{')
+        val jsonEnd = responseText.lastIndexOf('}')
+        if (jsonStart < 0 || jsonEnd < jsonStart) {
+            throw IllegalStateException("The AI service returned an unreadable extraction response.")
+        }
+        val json = responseText.substring(jsonStart, jsonEnd + 1)
+        val parsed = JSONObject(json)
+        val biomarkersJson = parsed.optJSONArray("biomarkers") ?: JSONArray()
+        val biomarkers = buildList {
+            for (index in 0 until biomarkersJson.length()) {
+                val item = biomarkersJson.optJSONObject(index) ?: continue
+                val name = item.optString("name").trim()
+                val value = item.optDouble("value", Double.NaN)
+                val unit = item.optString("unit").trim()
+                val secondary = item.optDouble("secondaryValue", Double.NaN)
+                val confidence = item.optDouble("confidence", Double.NaN)
+                if (name.isBlank() || unit.isBlank() || !value.isFinite()) continue
+                add(
+                    ExtractedBiomarker(
+                        name = name,
+                        value = value,
+                        secondaryValue = secondary.takeIf { it.isFinite() },
+                        unit = unit,
+                        referenceRange = item.optString("referenceRange").takeUnless { it.isBlank() || it == "null" },
+                        collectionDate = item.optString("collectionDate").takeUnless { it.isBlank() || it == "null" },
+                        confidence = confidence.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0)
+                    )
+                )
+            }
+        }
+        DocumentExtractionResult(
+            summary = parsed.optString("summary").trim().ifBlank { "No readable summary was returned. Review the extracted values before saving." },
+            biomarkers = biomarkers
+        )
     }
 
-    private fun generateRealTimeConversationalAiResponse(
+    private fun buildRelevantHealthContext(
         query: String,
         baselines: List<PersonalBaseline>,
-        records: List<HealthRecord>,
-        articles: List<MedicalKnowledgeArticle>
+        records: List<HealthRecord>
     ): String {
-        val lowerQ = query.lowercase(Locale.ROOT)
-        val primaryArticle = articles.firstOrNull() ?: MedicalKnowledgeBase.articles.first()
-        
-        val matchedBaseline = baselines.firstOrNull { 
-            lowerQ.contains(it.metricType.displayName.lowercase(Locale.ROOT)) ||
-            (it.metricType == HealthMetricType.STEPS && (lowerQ.contains("step") || lowerQ.contains("walk") || lowerQ.contains("activity"))) ||
-            (it.metricType == HealthMetricType.SLEEP && (lowerQ.contains("sleep") || lowerQ.contains("rest") || lowerQ.contains("tired"))) ||
-            (it.metricType == HealthMetricType.HEART_RATE && (lowerQ.contains("heart") || lowerQ.contains("pulse") || lowerQ.contains("bpm")))
-        }
-
-        val dataReference = if (matchedBaseline != null) {
-            "Based on your recorded records, your ${matchedBaseline.metricType.displayName} currently averages ${String.format(Locale.US, "%.1f", matchedBaseline.averageValue)} ${matchedBaseline.metricType.unit} (${matchedBaseline.status.name.lowercase().replace('_', ' ')})."
-        } else if (baselines.isNotEmpty()) {
-            "Looking across your ${baselines.size} tracked health metrics, here is real-time clinical guidance for your query:"
-        } else {
-            "Here is real-time evidence-based health guidance tailored to your question:"
-        }
-
-        val specificInsight = when {
-            lowerQ.contains("water") || lowerQ.contains("hydration") -> 
-                "Adequate hydration supports cellular metabolism, cardiovascular efficiency, and cognitive focus. A standard target is approximately 2.2 to 3 liters daily, adjusted for activity level and climate."
-            lowerQ.contains("sleep") || lowerQ.contains("tired") || lowerQ.contains("insomnia") ->
-                "Consistent sleep timing (7–9 hours nightly) significantly aids neurovascular repair and metabolic equilibrium. Avoiding screens 60 minutes before bed and maintaining a cool, dark room optimizes deep and REM sleep phases."
-            lowerQ.contains("walk") || lowerQ.contains("step") || lowerQ.contains("active") ->
-                "Regular daily walking (e.g., aiming for 7,000–10,000 steps) improves insulin sensitivity, supports vascular health, and reduces all-cause mortality risk according to WHO guidelines."
-            lowerQ.contains("food") || lowerQ.contains("diet") || lowerQ.contains("habit") || lowerQ.contains("eat") ->
-                "Focusing on whole foods, lean proteins, fiber-rich vegetables, and minimizing ultra-processed sugars helps sustain steady energy and long-term metabolic health."
-            else ->
-                primaryArticle.summary
-        }
-
-        return """
-$dataReference
-
-$specificInsight
-
-Clinical consensus from ${primaryArticle.organization} (${primaryArticle.year}):
-"${primaryArticle.summary}"
-
-Recommended action: ${primaryArticle.clinicalRecommendation}
-
-*Note: HealthMind AI provides real-time informational wellness analytics and does not replace professional medical advice.*
-        """.trimIndent()
-    }
-
-    private fun applySafetyVerification(text: String): String {
-        var filtered = text
-        // Ensure no absolute medical claims
-        filtered = filtered.replace(Regex("(?i)\\byou definitely have\\b"), "your data may be consistent with")
-        filtered = filtered.replace(Regex("(?i)\\bthis proves\\b"), "this suggests an association with")
-        filtered = filtered.replace(Regex("(?i)\\byou are cured\\b"), "your readings have stabilized")
-        return filtered
-    }
-
-    private fun callGeminiRest(prompt: String, baselineContext: String, articles: List<MedicalKnowledgeArticle>): String {
-        val models = listOf("gemini-1.5-flash", "gemini-2.0-flash", "gemini-pro", "gemini-3.5-flash")
-        var lastException: Exception? = null
-
-        for (modelName in models) {
-            try {
-                val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent?key=$apiKey"
-                val url = URL(endpoint)
-                val connection = url.openConnection() as HttpURLConnection
-                connection.requestMethod = "POST"
-                connection.setRequestProperty("Content-Type", "application/json")
-                connection.connectTimeout = 30000
-                connection.readTimeout = 30000
-                connection.doOutput = true
-
-                val evidenceText = articles.take(2).joinToString("\n") {
-                    "- ${it.title} (${it.organization}, ${it.year}): ${it.summary}"
-                }
-
-                val systemPrompt = """
-You are HealthMind AI, an evidence-grounded health intelligence system.
-User Baseline Context: $baselineContext
-Retrieved Medical Evidence:
-$evidenceText
-
-Rules:
-1. Ground answers strictly in user data and the retrieved evidence.
-2. Use cautious medical phrasing: 'may associate with', 'your recorded data shows', 'consider discussing with a doctor'.
-3. Never issue absolute medical diagnoses or claim definitive cure.
-4. Keep the response concise, clear, and structured with bullet points.
-                """.trimIndent()
-
-                val jsonRequest = JSONObject().apply {
-                    put("contents", JSONArray().apply {
-                        put(JSONObject().apply {
-                            put("parts", JSONArray().apply {
-                                put(JSONObject().put("text", "$systemPrompt\n\nUser Question: $prompt"))
-                            })
-                        })
-                    })
-                }
-
-                connection.outputStream.use { os ->
-                    os.write(jsonRequest.toString().toByteArray(Charsets.UTF_8))
-                }
-
-                val responseCode = connection.responseCode
-                if (responseCode == 200) {
-                    val responseBody = connection.inputStream.bufferedReader().use { it.readText() }
-                    val root = JSONObject(responseBody)
-                    val candidates = root.optJSONArray("candidates")
-                    val firstCandidate = candidates?.optJSONObject(0)
-                    val content = firstCandidate?.optJSONObject("content")
-                    val parts = content?.optJSONArray("parts")
-                    val text = parts?.optJSONObject(0)?.optString("text")
-                    if (!text.isNullOrEmpty()) {
-                        return text
-                    }
-                }
-            } catch (e: Exception) {
-                lastException = e
+        val q = query.lowercase(Locale.ROOT)
+        val requestedTypes = buildSet {
+            if (listOf("step", "walk", "activity", "exercise", "calorie").any(q::contains)) {
+                add(HealthMetricType.STEPS); add(HealthMetricType.CALORIES)
             }
+            if (listOf("sleep", "rest", "insomnia").any(q::contains)) add(HealthMetricType.SLEEP)
+            if (listOf("heart", "pulse", "bpm").any(q::contains)) add(HealthMetricType.HEART_RATE)
+            if (listOf("blood pressure", " bp ", "systolic", "diastolic").any(q::contains)) add(HealthMetricType.BLOOD_PRESSURE)
+            if (listOf("glucose", "blood sugar").any(q::contains)) add(HealthMetricType.BLOOD_GLUCOSE)
+            if (listOf("oxygen", "spo2").any(q::contains)) add(HealthMetricType.SPO2)
+            if (listOf("weight", "body weight").any(q::contains)) add(HealthMetricType.WEIGHT)
         }
-        throw lastException ?: RuntimeException("Gemini API call failed across all models")
+        if (requestedTypes.isEmpty()) return ""
+
+        val range: Pair<Long, Long>? = when {
+            "yesterday" in q -> {
+                val zone = ZoneId.systemDefault()
+                val date = LocalDate.now(zone).minusDays(1)
+                date.atStartOfDay(zone).toInstant().toEpochMilli() to date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+            }
+            "week" in q || "weekly" in q -> {
+                val period = HealthPeriods.current(HealthPeriod.WEEK)
+                period.start.toEpochMilli() to period.endExclusive.toEpochMilli()
+            }
+            "month" in q || "monthly" in q -> {
+                val period = HealthPeriods.current(HealthPeriod.MONTH)
+                period.start.toEpochMilli() to period.endExclusive.toEpochMilli()
+            }
+            "today" in q || requestedTypes.contains(HealthMetricType.STEPS) || requestedTypes.contains(HealthMetricType.CALORIES) -> {
+                val period = HealthPeriods.current(HealthPeriod.DAY)
+                period.start.toEpochMilli() to period.endExclusive.toEpochMilli()
+            }
+            else -> null
+        }
+
+        val relevant = records.asSequence()
+            .filter { it.type in requestedTypes && it.value.isFinite() && it.value >= 0.0 }
+            .filter { range == null || (it.timestamp >= range.first && it.timestamp < range.second) }
+            .sortedByDescending { it.timestamp }
+            .take(20)
+            .toList()
+        val relevantBaselines = baselines.filter { it.metricType in requestedTypes && it.averageValue.isFinite() }
+        if (relevant.isEmpty() && relevantBaselines.isEmpty()) return "No authorized records for the requested metric and period are available."
+
+        val zone = ZoneId.systemDefault()
+        val lines = mutableListOf<String>()
+        if (requestedTypes.contains(HealthMetricType.STEPS) && relevant.any { it.type == HealthMetricType.STEPS }) {
+            val total = dailyStepTotalsByDate(relevant, zone).values.sum()
+            val periodLabel = when {
+                "yesterday" in q -> "yesterday"
+                "week" in q || "weekly" in q -> "this calendar week"
+                "month" in q || "monthly" in q -> "this calendar month"
+                else -> "today"
+            }
+            lines += "Recorded step total for $periodLabel: $total steps."
+        }
+        relevant.forEach { record ->
+            if (record.type == HealthMetricType.STEPS) return@forEach
+            val date = Instant.ofEpochMilli(record.timestamp).atZone(zone).toLocalDate()
+            lines += "${record.type.displayName}: ${record.value}${record.secondaryValue?.let { "/$it" }.orEmpty()} ${record.unit}, recorded $date."
+        }
+        relevantBaselines.forEach { baseline ->
+            lines += "${baseline.metricType.displayName} personal average: ${"%.1f".format(Locale.US, baseline.averageValue)} ${baseline.metricType.unit}, based on ${baseline.sampleCount} valid samples."
+        }
+        return lines.joinToString("\n")
     }
 
     // Generator for full clinical health reports
@@ -395,11 +396,7 @@ Rules:
             changesToMonitor = monitor,
             confidenceLevel = confidenceLabel,
             supportingData = supportingData,
-            evidenceSources = listOf(
-                "WHO Global Recommendations on Physical Activity",
-                "American Heart Association Baseline Reference Guidelines",
-                "National Sleep Foundation Restorative Metrics"
-            ),
+            evidenceSources = emptyList(),
             limitations = "Observations are generated from consumer wearable and manual home records. Environmental factors and measurement intervals may influence variance.",
             actionSteps = actionSteps
         )

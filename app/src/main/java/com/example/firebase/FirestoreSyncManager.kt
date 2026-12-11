@@ -4,6 +4,10 @@ import android.content.Context
 import android.util.Log
 import com.example.R
 import com.example.auth.UserProfile
+import com.example.ai.ChatMessage
+import com.example.ai.ChatSessionSummary
+import com.example.ai.MessageSender
+import com.example.data.settings.HealthGoals
 import com.example.domain.model.DataSource
 import com.example.domain.model.EmergencyContact
 import com.example.domain.model.HealthMetricType
@@ -27,6 +31,110 @@ class FirestoreSyncManager(private val context: Context) {
 
     private var recordsListener: ListenerRegistration? = null
     private var contactsListener: ListenerRegistration? = null
+
+    suspend fun loadHealthGoals(userId: String): HealthGoals? {
+        if (userId.isBlank()) return null
+        val snapshot = firestore.collection("users").document(userId)
+            .collection("settings").document("health_goals").get().await()
+        if (!snapshot.exists()) return null
+        fun number(field: String, default: Float): Float =
+            (snapshot.getDouble(field)?.toFloat() ?: default).takeIf { it.isFinite() && it > 0f } ?: default
+        return HealthGoals(
+            dailySteps = number("dailySteps", 10000f),
+            sleepHours = number("sleepHours", 8f),
+            hydrationMl = number("hydrationMl", 2500f)
+        )
+    }
+
+    suspend fun saveHealthGoals(userId: String, goals: HealthGoals) {
+        if (userId.isBlank()) return
+        firestore.collection("users").document(userId)
+            .collection("settings").document("health_goals")
+            .set(
+                mapOf(
+                    "dailySteps" to goals.dailySteps.toDouble(),
+                    "sleepHours" to goals.sleepHours.toDouble(),
+                    "hydrationMl" to goals.hydrationMl.toDouble(),
+                    "updatedAt" to System.currentTimeMillis()
+                ),
+                SetOptions.merge()
+            ).await()
+    }
+
+    suspend fun saveMedicalDocument(userId: String, documentId: String, data: Map<String, Any?>) {
+        require(userId.isNotBlank() && documentId.isNotBlank())
+        firestore.collection("users").document(userId)
+            .collection("medical_documents").document(documentId)
+            .set(data, SetOptions.merge()).await()
+    }
+
+    suspend fun deleteMedicalDocument(userId: String, documentId: String) {
+        if (userId.isBlank() || documentId.isBlank()) return
+        firestore.collection("users").document(userId)
+            .collection("medical_documents").document(documentId).delete().await()
+    }
+
+    suspend fun deleteDocumentMedicalRecords(userId: String, documentId: String) {
+        if (userId.isBlank() || documentId.isBlank()) return
+        val collection = firestore.collection("users").document(userId).collection("health_records")
+        val documents = collection.whereEqualTo("note", "Reviewed result from $documentId")
+            .get().await().documents
+            .filter { it.getString("source") == DataSource.DOCUMENT_EXTRACTION.name }
+        documents.chunked(400).forEach { chunk ->
+            val batch = firestore.batch()
+            chunk.forEach { batch.delete(it.reference) }
+            batch.commit().await()
+        }
+    }
+
+    suspend fun saveChatMessage(userId: String, sessionId: String, title: String, message: ChatMessage) {
+        if (userId.isBlank()) return
+        require(sessionId.isNotBlank() && message.text.length <= 12_000)
+        val session = firestore.collection("users").document(userId)
+            .collection("chat_sessions").document(sessionId)
+        session.set(
+            mapOf("id" to sessionId, "title" to title.take(80), "updatedAt" to message.timestamp),
+            SetOptions.merge()
+        ).await()
+        session.collection("messages").document(message.id).set(
+            mapOf(
+                "id" to message.id,
+                "sender" to message.sender.name,
+                "text" to message.text,
+                "timestamp" to message.timestamp
+            )
+        ).await()
+    }
+
+    suspend fun getChatSessions(userId: String): List<ChatSessionSummary> {
+        if (userId.isBlank()) return emptyList()
+        return firestore.collection("users").document(userId)
+            .collection("chat_sessions").orderBy("updatedAt", com.google.firebase.firestore.Query.Direction.DESCENDING)
+            .limit(30).get().await().documents.mapNotNull { document ->
+                val id = document.id
+                val title = document.getString("title") ?: return@mapNotNull null
+                ChatSessionSummary(id, title, document.getLong("updatedAt") ?: 0L)
+            }
+    }
+
+    suspend fun getChatMessages(userId: String, sessionId: String): List<ChatMessage> {
+        if (userId.isBlank() || sessionId.isBlank()) return emptyList()
+        val snapshots = firestore.collection("users").document(userId)
+            .collection("chat_sessions").document(sessionId).collection("messages")
+            .orderBy("timestamp").limit(200).get().await()
+        return snapshots.documents.mapNotNull { document ->
+            val sender = document.getString("sender")?.let { runCatching { MessageSender.valueOf(it) }.getOrNull() }
+                ?: return@mapNotNull null
+            val text = document.getString("text") ?: return@mapNotNull null
+            ChatMessage(
+                id = document.id,
+                sender = sender,
+                text = text,
+                timestamp = document.getLong("timestamp") ?: 0L,
+                isSafetyVerified = false
+            )
+        }
+    }
 
     /**
      * Stores or updates the user profile in Firestore under /users/{userId}
@@ -83,29 +191,67 @@ class FirestoreSyncManager(private val context: Context) {
     suspend fun syncHealthRecordsBatch(records: List<HealthRecord>, userId: String) {
         if (userId.isEmpty() || records.isEmpty()) return
         try {
-            val batch = firestore.batch()
             val collection = firestore.collection("users").document(userId).collection("health_records")
-            for (record in records.take(100)) {
-                val doc = collection.document(record.id)
-                val data = hashMapOf(
-                    "id" to record.id,
-                    "userId" to userId,
-                    "type" to record.type.name,
-                    "value" to record.value,
-                    "secondaryValue" to (record.secondaryValue ?: 0.0),
-                    "unit" to record.unit,
-                    "timestamp" to record.timestamp,
-                    "source" to record.source.name,
-                    "note" to (record.note ?: "")
-                )
-                batch.set(doc, data, SetOptions.merge())
+            records.chunked(400).forEach { chunk ->
+                val batch = firestore.batch()
+                chunk.forEach { record ->
+                    batch.set(collection.document(record.id), record.toFirestoreData(userId), SetOptions.merge())
+                }
+                batch.commit().await()
             }
-            batch.commit().await()
             Log.d(TAG, "Successfully committed batch of ${records.size} records to Firestore")
         } catch (e: Exception) {
             Log.w(TAG, "Failed to commit batch to Firestore: ${e.message}")
         }
     }
+
+    /** Removes stale interval-based step rows and writes the current deduplicated daily totals. */
+    suspend fun replaceHealthConnectStepsSince(
+        sinceTimestamp: Long,
+        dailyTotals: List<HealthRecord>,
+        userId: String
+    ) {
+        if (userId.isEmpty()) return
+        try {
+            val collection = firestore.collection("users").document(userId).collection("health_records")
+            val oldStepDocuments = collection.whereEqualTo("type", HealthMetricType.STEPS.name)
+                .get()
+                .await()
+                .documents
+                .filter { document ->
+                    document.getString("source") == DataSource.HEALTH_CONNECT.name &&
+                        (document.getLong("timestamp") ?: Long.MIN_VALUE) >= sinceTimestamp
+                }
+            val retainedIds = dailyTotals.mapTo(mutableSetOf()) { it.id }
+
+            oldStepDocuments.filterNot { it.id in retainedIds }.chunked(400).forEach { chunk ->
+                val batch = firestore.batch()
+                chunk.forEach { batch.delete(it.reference) }
+                batch.commit().await()
+            }
+            dailyTotals.chunked(400).forEach { chunk ->
+                val batch = firestore.batch()
+                chunk.forEach { record ->
+                    batch.set(collection.document(record.id), record.toFirestoreData(userId), SetOptions.merge())
+                }
+                batch.commit().await()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to replace Health Connect step rows: ${e.message}")
+        }
+    }
+
+    private fun HealthRecord.toFirestoreData(userId: String) = hashMapOf(
+        "id" to id,
+        "userId" to userId,
+        "type" to type.name,
+        "value" to value,
+        "secondaryValue" to (secondaryValue ?: 0.0),
+        "unit" to unit,
+        "timestamp" to timestamp,
+        "source" to source.name,
+        "note" to (note ?: "")
+    )
 
     /**
      * Syncs an emergency contact to Firestore under /users/{userId}/emergency_contacts/{contactId}

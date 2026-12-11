@@ -1,9 +1,15 @@
 package com.example.ui
 
 import android.app.Application
+import android.net.Uri
+import android.util.Log
+import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.ChatMessage
+import com.example.ai.ChatSessionSummary
+import com.example.ai.DocumentExtractionResult
+import com.example.ai.ExtractedBiomarker
 import com.example.ai.HealthIntelligenceEngine
 import com.example.ai.MessageSender
 import com.example.auth.AuthManager
@@ -17,6 +23,7 @@ import com.example.data.repository.SyncEngineState
 import com.example.data.settings.HealthGoals
 import com.example.data.settings.NotificationPrefs
 import com.example.data.settings.SettingsRepository
+import com.example.firebase.FirestoreSyncManager
 import com.example.domain.model.*
 import com.example.healthconnect.HealthConnectBridge
 import com.example.healthconnect.HealthConnectConnectionState
@@ -25,16 +32,43 @@ import com.example.healthconnect.StepCounterSensorBridge
 import com.example.sos.SosActivationState
 import com.example.sos.SosManager
 import com.example.ui.theme.AppThemeMode
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.storage.FirebaseStorage
+import com.google.firebase.storage.StorageException
+import com.google.firebase.storage.StorageMetadata
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.tasks.await
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.text.SimpleDateFormat
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.*
+import java.util.zip.ZipInputStream
 
 data class HealthDimension(
     val title: String,
     val status: MetricStatus,
     val description: String
+)
+
+data class DocumentReviewDraft(
+    val id: String,
+    val fileName: String,
+    val mimeType: String,
+    val fileSizeBytes: Long,
+    val storagePath: String,
+    val analysis: DocumentExtractionResult
 )
 
 data class UiState(
@@ -46,7 +80,14 @@ data class UiState(
     val syncState: SyncEngineState = SyncEngineState(),
     val contacts: List<EmergencyContact> = emptyList(),
     val documents: List<UploadedDocument> = emptyList(),
+    val isDocumentUploading: Boolean = false,
+    val documentUploadProgress: Float = 0f,
+    val documentUploadError: String? = null,
+    val documentDraft: DocumentReviewDraft? = null,
+    val isSavingDocumentReview: Boolean = false,
     val chatMessages: List<ChatMessage> = emptyList(),
+    val chatSessions: List<ChatSessionSummary> = emptyList(),
+    val activeChatSessionId: String = "",
     val isChatLoading: Boolean = false,
     val generatedReport: HealthReport? = null,
     val selectedMetricForDetail: HealthMetricType? = null,
@@ -57,6 +98,7 @@ data class UiState(
     val notificationMessage: String? = null
 )
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class HealthMindViewModel(application: Application) : AndroidViewModel(application) {
 
     val repository = HealthRepository(application)
@@ -65,8 +107,17 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
     val sosManager = SosManager(application, repository, viewModelScope)
     private val aiEngine = HealthIntelligenceEngine()
     val settingsRepository = SettingsRepository(application)
+    private val firestoreSyncManager = FirestoreSyncManager(application)
+    private val activeUserId = MutableStateFlow(
+        application.getSharedPreferences("healthmind_auth_prefs", android.content.Context.MODE_PRIVATE)
+            .getString("user_uid", "") ?: ""
+    )
     // Step tracking bridge - native sensor fallback
     private val stepCounterBridge = StepCounterSensorBridge(application)
+    private val healthSyncMutex = Mutex()
+    @Volatile private var activeDocumentUpload: com.google.firebase.storage.UploadTask? = null
+    private var activeChatSessionId = UUID.randomUUID().toString()
+    private var loadedChatUserId: String? = null
 
     // ---- Global preferences (persisted in DataStore) ----
     val themeMode: StateFlow<AppThemeMode> = settingsRepository.themeMode
@@ -78,7 +129,8 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
     val autoSync: StateFlow<Boolean> = settingsRepository.autoSync
         .stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.Eagerly, true)
 
-    val goals: StateFlow<HealthGoals> = settingsRepository.goals
+    val goals: StateFlow<HealthGoals> = activeUserId
+        .flatMapLatest { settingsRepository.goalsForUser(it) }
         .stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.Eagerly, HealthGoals())
 
     val notificationPrefs: StateFlow<NotificationPrefs> = settingsRepository.notificationPrefs
@@ -105,7 +157,18 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun saveGoals(goals: HealthGoals) {
-        viewModelScope.launch { settingsRepository.setGoals(goals) }
+        viewModelScope.launch {
+            val uid = activeUserId.value
+            settingsRepository.setGoals(uid, goals)
+            if (uid.isNotBlank()) {
+                runCatching { firestoreSyncManager.saveHealthGoals(uid, goals) }
+                    .onFailure { error ->
+                        _uiState.update {
+                            it.copy(notificationMessage = "Goal saved on this device. Cloud sync failed: ${error.message ?: "try again later"}")
+                        }
+                    }
+            }
+        }
     }
 
     fun saveNotificationPrefs(prefs: NotificationPrefs) {
@@ -210,6 +273,29 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
 
     init {
         viewModelScope.launch {
+            authManager.authState.collectLatest { authState ->
+                val uid = (authState as? AuthState.Authenticated)?.user?.uid.orEmpty()
+                activeUserId.value = uid
+                repository.setActiveUser(uid)
+                restoreChatHistoryForUser(uid)
+                if (uid.isNotBlank()) {
+                    runCatching {
+                        val remoteGoals = firestoreSyncManager.loadHealthGoals(uid)
+                        if (remoteGoals != null) {
+                            settingsRepository.setGoals(uid, remoteGoals)
+                        } else {
+                            firestoreSyncManager.saveHealthGoals(uid, settingsRepository.goalsForUser(uid).first())
+                        }
+                    }.onFailure { error ->
+                        _uiState.update {
+                            it.copy(notificationMessage = "Using this device's saved goals. Cloud goal sync failed: ${error.message ?: "try again later"}")
+                        }
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
             repository.initializeSeedDataIfNeeded()
             loadAllData()
@@ -267,7 +353,78 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
             sources = emptyList(),
             shapAttributions = emptyList()
         )
-        _uiState.update { it.copy(chatMessages = listOf(welcomeMsg)) }
+        activeChatSessionId = UUID.randomUUID().toString()
+        _uiState.update {
+            it.copy(chatMessages = listOf(welcomeMsg), activeChatSessionId = activeChatSessionId)
+        }
+    }
+
+    private suspend fun restoreChatHistoryForUser(userId: String) {
+        if (loadedChatUserId == userId) return
+        loadedChatUserId = userId
+        activeChatSessionId = UUID.randomUUID().toString()
+        if (userId.isBlank()) {
+            val welcome = ChatMessage(
+                sender = MessageSender.AI_ASSISTANT,
+                text = "Hello! I am HealthMind AI. Sign in to keep your chat history across sessions.",
+                isSafetyVerified = false
+            )
+            _uiState.update { it.copy(chatSessions = emptyList(), chatMessages = listOf(welcome), activeChatSessionId = activeChatSessionId) }
+            return
+        }
+        try {
+            val sessions = firestoreSyncManager.getChatSessions(userId)
+            val latest = sessions.firstOrNull()
+            val messages = latest?.let { firestoreSyncManager.getChatMessages(userId, it.id) }.orEmpty()
+            if (latest != null) activeChatSessionId = latest.id
+            _uiState.update {
+                it.copy(
+                    chatSessions = sessions,
+                    chatMessages = messages.ifEmpty { listOf(welcomeChatMessage()) },
+                    activeChatSessionId = activeChatSessionId
+                )
+            }
+        } catch (e: Exception) {
+            _uiState.update {
+                it.copy(
+                    chatSessions = emptyList(),
+                    chatMessages = listOf(welcomeChatMessage()),
+                    activeChatSessionId = activeChatSessionId,
+                    notificationMessage = "Could not load saved chats. Check your connection and try again."
+                )
+            }
+        }
+    }
+
+    private fun welcomeChatMessage() = ChatMessage(
+        sender = MessageSender.AI_ASSISTANT,
+        text = "Hello! I am HealthMind AI. Ask a general wellness question or ask about health information that you have recorded.",
+        isSafetyVerified = false
+    )
+
+    fun startNewChat() {
+        if (_uiState.value.isChatLoading) return
+        activeChatSessionId = UUID.randomUUID().toString()
+        _uiState.update {
+            it.copy(chatMessages = listOf(welcomeChatMessage()), activeChatSessionId = activeChatSessionId)
+        }
+    }
+
+    fun loadChatSession(sessionId: String) {
+        val userId = activeUserId.value
+        if (userId.isBlank() || sessionId.isBlank() || _uiState.value.isChatLoading) return
+        viewModelScope.launch {
+            runCatching { firestoreSyncManager.getChatMessages(userId, sessionId) }
+                .onSuccess { messages ->
+                    activeChatSessionId = sessionId
+                    _uiState.update {
+                        it.copy(chatMessages = messages.ifEmpty { listOf(welcomeChatMessage()) }, activeChatSessionId = sessionId)
+                    }
+                }
+                .onFailure {
+                    _uiState.update { it.copy(notificationMessage = "Could not open this chat. Check your connection and retry.") }
+                }
+        }
     }
 
     private suspend fun loadAllData() {
@@ -337,69 +494,88 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
 
     fun syncHealthConnectNow(showNotifications: Boolean = true) {
         viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    syncState = it.syncState.copy(
-                        status = HealthConnectSyncStatus.SYNCING,
-                        message = "Checking health-data access…"
+            val lastAttempt = healthConnectBridge.lastSyncTimestamp.value
+            if (!showNotifications && lastAttempt != null &&
+                System.currentTimeMillis() - lastAttempt < 60_000L
+            ) {
+                return@launch
+            }
+
+            if (!healthSyncMutex.tryLock()) return@launch
+            try {
+                _uiState.update {
+                    it.copy(
+                        syncState = it.syncState.copy(
+                            status = HealthConnectSyncStatus.SYNCING,
+                            message = "Checking health-data access…"
+                        )
                     )
-                )
-            }
-
-            val result = healthConnectBridge.synchronizeHealthRecords()
-            if (result.records.isNotEmpty()) {
-                repository.addRecords(result.records)
-            }
-            healthConnectBridge.recordSyncCompleted(result.records.size)
-            refreshDailyStepTotal()
-
-            val granted = healthConnectBridge.grantedPermissions.value
-            val syncStatus = when (result.outcome) {
-                HealthSyncOutcome.SUCCESS -> HealthConnectSyncStatus.CONNECTED
-                HealthSyncOutcome.NO_RECORDS -> HealthConnectSyncStatus.CONNECTED
-                HealthSyncOutcome.PERMISSION_REQUIRED -> HealthConnectSyncStatus.PERMISSION_REQUIRED
-                HealthSyncOutcome.UNAVAILABLE -> HealthConnectSyncStatus.UNAVAILABLE
-                HealthSyncOutcome.FAILED -> HealthConnectSyncStatus.SYNC_ERROR
-                HealthSyncOutcome.SYNCING, HealthSyncOutcome.CHECKING -> HealthConnectSyncStatus.SYNCING
-            }
-
-            val displayMessage = when (result.outcome) {
-                HealthSyncOutcome.SUCCESS -> {
-                    val timeStr = result.lastSuccessfulSyncTime?.let {
-                        SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(it))
-                    } ?: "just now"
-                    "Synced successfully at $timeStr"
                 }
-                HealthSyncOutcome.NO_RECORDS -> "No records available yet"
-                HealthSyncOutcome.PERMISSION_REQUIRED -> "Permission required for Health Connect"
-                HealthSyncOutcome.UNAVAILABLE -> result.message
-                HealthSyncOutcome.FAILED -> "Sync failed — tap Sync Now to retry"
-                else -> result.message
-            }
 
-            _uiState.update {
-                it.copy(
-                    syncState = it.syncState.copy(
-                        status = syncStatus,
-                        lastSyncTime = result.lastSuccessfulSyncTime ?: it.syncState.lastSyncTime,
-                        newRecordsCount = result.records.size,
-                        grantedCategories = granted,
-                        message = displayMessage
-                    ),
-                    notificationMessage = if (showNotifications) {
-                        when (result.outcome) {
-                            HealthSyncOutcome.SUCCESS ->
-                                "Imported ${result.records.size} record(s) from Health Connect."
-                            HealthSyncOutcome.NO_RECORDS -> result.message
-                            HealthSyncOutcome.PERMISSION_REQUIRED -> result.message
-                            HealthSyncOutcome.UNAVAILABLE -> result.message
-                            HealthSyncOutcome.FAILED -> result.message
-                            else -> null
-                        }
-                    } else {
-                        it.notificationMessage
+                val result = healthConnectBridge.synchronizeHealthRecords()
+                val syncSucceeded = result.outcome == HealthSyncOutcome.SUCCESS ||
+                    result.outcome == HealthSyncOutcome.NO_RECORDS
+                if (syncSucceeded && result.stepRangeStartTime != null) {
+                    val stepRecords = result.records.filter { it.type == HealthMetricType.STEPS }
+                    repository.replaceHealthConnectStepsSince(result.stepRangeStartTime, stepRecords)
+                }
+                val otherRecords = result.records.filter { it.type != HealthMetricType.STEPS }
+                if (otherRecords.isNotEmpty()) {
+                    repository.addRecords(otherRecords)
+                }
+                healthConnectBridge.recordSyncCompleted(result.records.size)
+                refreshDailyStepTotal()
+
+                val granted = healthConnectBridge.grantedPermissions.value
+                val syncStatus = when (result.outcome) {
+                    HealthSyncOutcome.SUCCESS -> HealthConnectSyncStatus.CONNECTED
+                    HealthSyncOutcome.NO_RECORDS -> HealthConnectSyncStatus.CONNECTED
+                    HealthSyncOutcome.PERMISSION_REQUIRED -> HealthConnectSyncStatus.PERMISSION_REQUIRED
+                    HealthSyncOutcome.UNAVAILABLE -> HealthConnectSyncStatus.UNAVAILABLE
+                    HealthSyncOutcome.FAILED -> HealthConnectSyncStatus.SYNC_ERROR
+                    HealthSyncOutcome.SYNCING, HealthSyncOutcome.CHECKING -> HealthConnectSyncStatus.SYNCING
+                }
+
+                val displayMessage = when (result.outcome) {
+                    HealthSyncOutcome.SUCCESS -> {
+                        val timeStr = result.lastSuccessfulSyncTime?.let {
+                            SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(it))
+                        } ?: "just now"
+                        "Synced successfully at $timeStr"
                     }
-                )
+                    HealthSyncOutcome.NO_RECORDS -> result.message
+                    HealthSyncOutcome.PERMISSION_REQUIRED -> result.message
+                    HealthSyncOutcome.UNAVAILABLE -> result.message
+                    HealthSyncOutcome.FAILED -> result.message
+                    else -> result.message
+                }
+
+                _uiState.update {
+                    it.copy(
+                        syncState = it.syncState.copy(
+                            status = syncStatus,
+                            lastSyncTime = result.lastSuccessfulSyncTime ?: it.syncState.lastSyncTime,
+                            newRecordsCount = result.records.size,
+                            grantedCategories = granted,
+                            message = displayMessage
+                        ),
+                        notificationMessage = if (showNotifications) result.message else it.notificationMessage
+                    )
+                }
+            } catch (e: Exception) {
+                val message = e.message?.takeIf { it.isNotBlank() }
+                    ?: "Health data could not be refreshed. Try again."
+                _uiState.update {
+                    it.copy(
+                        syncState = it.syncState.copy(
+                            status = HealthConnectSyncStatus.SYNC_ERROR,
+                            message = message
+                        ),
+                        notificationMessage = if (showNotifications) message else it.notificationMessage
+                    )
+                }
+            } finally {
+                healthSyncMutex.unlock()
             }
         }
     }
@@ -443,38 +619,77 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
 
     // AI Chat
     fun sendChatMessage(query: String) {
-        if (query.isBlank()) return
+        if (query.isBlank() || _uiState.value.isChatLoading) return
         val userMsg = ChatMessage(sender = MessageSender.USER, text = query)
-        val currentList = _uiState.value.chatMessages + userMsg
-        _uiState.update { it.copy(chatMessages = currentList, isChatLoading = true) }
+        _uiState.update { it.copy(chatMessages = it.chatMessages + userMsg, isChatLoading = true) }
+        requestAiAnswer(query, activeChatSessionId, userMsg)
+    }
 
+    fun retryLastChatMessage() {
+        val state = _uiState.value
+        if (state.isChatLoading) return
+        val query = state.chatMessages.lastOrNull { it.sender == MessageSender.USER }?.text ?: return
+        val error = state.chatMessages.lastOrNull()?.takeIf { it.isError }
+        _uiState.update {
+            it.copy(
+                chatMessages = if (error == null) it.chatMessages else it.chatMessages.filterNot { message -> message.id == error.id },
+                isChatLoading = true
+            )
+        }
+        requestAiAnswer(query, activeChatSessionId, userMessage = null)
+    }
+
+    private fun requestAiAnswer(query: String, sessionId: String, userMessage: ChatMessage?) {
         viewModelScope.launch {
-            val baselinesList = _uiState.value.baselines.values.toList()
-            val recent = _uiState.value.records.take(20)
-
-            // If user has zero records and asks about personal data:
-            if (recent.isEmpty() && (query.contains("my ", ignoreCase = true) || query.contains("trend", ignoreCase = true))) {
-                val noDataMsg = ChatMessage(
-                    sender = MessageSender.AI_ASSISTANT,
-                    text = "I don't have enough recorded health information to provide a personalized trend analysis yet. Connect Google Health Connect or log your biometrics manually to begin receiving personal health insights.",
-                    sources = emptyList()
+            val uid = activeUserId.value
+            if (uid.isNotBlank() && userMessage != null) {
+                runCatching { persistChatMessage(uid, sessionId, userMessage) }
+                    .onFailure {
+                        _uiState.update { state ->
+                            state.copy(notificationMessage = "This message could not be synced to chat history. The AI request will still continue.")
+                        }
+                    }
+            }
+            val history = _uiState.value.chatMessages.dropLast(1)
+            try {
+                val aiMessage = aiEngine.answerHealthQuery(
+                    userQuery = query,
+                    userBaselines = _uiState.value.baselines.values.toList(),
+                    recentRecords = _uiState.value.records,
+                    conversationHistory = history
                 )
-                _uiState.update {
-                    it.copy(
-                        chatMessages = it.chatMessages + noDataMsg,
-                        isChatLoading = false
-                    )
+                _uiState.update { it.copy(chatMessages = it.chatMessages + aiMessage, isChatLoading = false) }
+                if (uid.isNotBlank()) {
+                    runCatching { persistChatMessage(uid, sessionId, aiMessage) }
+                        .onFailure {
+                            _uiState.update { state ->
+                                state.copy(notificationMessage = "The reply is shown, but it could not be saved to chat history.")
+                            }
+                        }
                 }
-                return@launch
-            }
-
-            val aiMsg = aiEngine.answerHealthQuery(query, baselinesList, recent)
-            _uiState.update {
-                it.copy(
-                    chatMessages = it.chatMessages + aiMsg,
-                    isChatLoading = false
+            } catch (e: Exception) {
+                val errorMessage = ChatMessage(
+                    sender = MessageSender.AI_ASSISTANT,
+                    text = "I couldn't reach the AI service. Check your connection and try again.",
+                    isSafetyVerified = false,
+                    isError = true
                 )
+                _uiState.update { it.copy(chatMessages = it.chatMessages + errorMessage, isChatLoading = false) }
             }
+        }
+    }
+
+    private suspend fun persistChatMessage(userId: String, sessionId: String, message: ChatMessage) {
+        val existing = _uiState.value.chatSessions.firstOrNull { it.id == sessionId }
+        val title = existing?.title ?: _uiState.value.chatMessages
+            .lastOrNull { it.sender == MessageSender.USER }?.text.orEmpty().take(80).ifBlank { "Health conversation" }
+        firestoreSyncManager.saveChatMessage(userId, sessionId, title, message)
+        val session = ChatSessionSummary(sessionId, title, message.timestamp)
+        _uiState.update { state ->
+            state.copy(
+                chatSessions = (listOf(session) + state.chatSessions.filterNot { it.id == sessionId })
+                    .sortedByDescending { it.updatedAt }
+            )
         }
     }
 
@@ -509,32 +724,326 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     // Document Upload & Biomarker Extraction
-    fun uploadDocumentAndExtract(fileName: String, fileType: String, content: String) {
+    fun uploadDocumentAndExtract(
+        uri: Uri,
+        documentId: String,
+        fileName: String,
+        mimeType: String
+    ) {
+        if (_uiState.value.isDocumentUploading) return
         viewModelScope.launch {
-            val (extractedRecords, summary) = aiEngine.parseDocumentContent(fileName, content)
-
-            repository.addDocument(
-                HealthDocumentEntity(
-                    id = UUID.randomUUID().toString(),
-                    fileName = fileName,
-                    fileType = fileType,
-                    uploadTimestamp = System.currentTimeMillis(),
-                    extractedCount = extractedRecords.size,
-                    rawContent = content
-                )
-            )
-
-            extractedRecords.forEach { record ->
-                repository.addRecord(record)
-            }
-
             _uiState.update {
                 it.copy(
-                    isDocumentUploadOpen = false,
-                    notificationMessage = summary
+                    isDocumentUploading = true,
+                    documentUploadProgress = 0f,
+                    documentUploadError = null,
+                    documentDraft = null
                 )
             }
+            var uploadCompleted = false
+            try {
+                val uid = activeUserId.value
+                val firebaseUid = FirebaseAuth.getInstance().currentUser?.uid
+                require(uid.isNotBlank() && firebaseUid == uid) {
+                    "Sign in with your Firebase account before uploading a medical report."
+                }
+
+                val bytes = withContext(Dispatchers.IO) {
+                    val input = getApplication<Application>().contentResolver.openInputStream(uri)
+                        ?: throw IllegalStateException("Android Files could not open the selected document.")
+                    input.use { readLimited(it, 20 * 1024 * 1024) }
+                }
+                require(bytes.isNotEmpty()) { "The selected medical report is empty." }
+
+                val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").take(120).ifBlank { "report" }
+                val storagePath = "users/$uid/medical_documents/$documentId/$safeName"
+                val storageReference = FirebaseStorage.getInstance().reference.child(storagePath)
+                val uploadTask = storageReference.putFile(
+                    uri,
+                    StorageMetadata.Builder().setContentType(mimeType).build()
+                )
+                activeDocumentUpload = uploadTask
+                uploadTask.addOnProgressListener { snapshot ->
+                    val progress = if (snapshot.totalByteCount > 0L) {
+                        snapshot.bytesTransferred.toFloat() / snapshot.totalByteCount.toFloat()
+                    } else 0f
+                    _uiState.update { it.copy(documentUploadProgress = progress.coerceIn(0f, 1f)) }
+                }
+                withTimeout(120_000L) { uploadTask.await() }
+                uploadCompleted = true
+
+                val extractedText = when {
+                    mimeType == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> extractDocxText(bytes)
+                    mimeType == "text/plain" -> bytes.toString(Charsets.UTF_8).take(100_000)
+                    else -> null
+                }
+                val analysis = if (mimeType == "application/msword") {
+                    DocumentExtractionResult(
+                        summary = "This legacy DOC file was uploaded. Automatic text extraction is unavailable for this format; convert it to PDF or DOCX to review biomarkers.",
+                        biomarkers = emptyList()
+                    )
+                } else {
+                    aiEngine.extractDocument(fileName, mimeType, bytes, extractedText)
+                }
+
+                val createdAt = System.currentTimeMillis()
+                val biomarkerMaps = analysis.biomarkers.map { it.toFirestoreMap() }
+                val metadata = mapOf(
+                    "id" to documentId,
+                    "userId" to uid,
+                    "fileName" to fileName,
+                    "mimeType" to mimeType,
+                    "fileSizeBytes" to bytes.size.toLong(),
+                    "storagePath" to storagePath,
+                    "uploadedAt" to createdAt,
+                    "summary" to analysis.summary,
+                    "extractedBiomarkers" to biomarkerMaps,
+                    "reviewStatus" to "pending_review"
+                )
+                firestoreSyncManager.saveMedicalDocument(uid, documentId, metadata)
+                repository.addDocument(
+                    HealthDocumentEntity(
+                        id = documentId,
+                        fileName = fileName,
+                        fileType = mimeType,
+                        uploadTimestamp = createdAt,
+                        extractedCount = analysis.biomarkers.size,
+                        rawContent = "",
+                        userId = uid,
+                        storagePath = storagePath,
+                        summary = analysis.summary,
+                        extractedJson = biomarkerMaps.toJson(),
+                        fileSizeBytes = bytes.size.toLong(),
+                        reviewStatus = "pending_review"
+                    )
+                )
+                _uiState.update {
+                    it.copy(
+                        isDocumentUploading = false,
+                        documentUploadProgress = 1f,
+                        documentUploadError = null,
+                        documentDraft = DocumentReviewDraft(
+                            id = documentId,
+                            fileName = fileName,
+                            mimeType = mimeType,
+                            fileSizeBytes = bytes.size.toLong(),
+                            storagePath = storagePath,
+                            analysis = analysis
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w("MedicalDocument", "Upload or extraction failed (${e.javaClass.simpleName}).")
+                _uiState.update {
+                    it.copy(
+                        isDocumentUploading = false,
+                        documentUploadError = when {
+                            uploadCompleted -> "The file uploaded, but analysis or report saving failed. Retry to finish processing. ${e.message ?: ""}".trim()
+                            else -> e.message ?: "The medical report could not be uploaded. Try again."
+                        }
+                    )
+                }
+            } finally {
+                activeDocumentUpload = null
+            }
         }
+    }
+
+    fun cancelDocumentUpload() {
+        activeDocumentUpload?.cancel()
+        _uiState.update { it.copy(isDocumentUploading = false, documentUploadError = "Upload canceled.") }
+    }
+
+    fun confirmDocumentReview() {
+        val draft = _uiState.value.documentDraft ?: return
+        if (_uiState.value.isSavingDocumentReview) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSavingDocumentReview = true, documentUploadError = null) }
+            try {
+                val uid = activeUserId.value
+                require(uid.isNotBlank() && FirebaseAuth.getInstance().currentUser?.uid == uid) {
+                    "Your Firebase sign-in changed. Sign in again to save this report."
+                }
+                val biomarkerMaps = draft.analysis.biomarkers.map { it.toFirestoreMap() }
+                firestoreSyncManager.saveMedicalDocument(
+                    uid,
+                    draft.id,
+                    mapOf(
+                        "reviewStatus" to "verified",
+                        "verifiedAt" to System.currentTimeMillis(),
+                        "extractedBiomarkers" to biomarkerMaps
+                    )
+                )
+                repository.addDocument(
+                    HealthDocumentEntity(
+                        id = draft.id,
+                        fileName = draft.fileName,
+                        fileType = draft.mimeType,
+                        uploadTimestamp = System.currentTimeMillis(),
+                        extractedCount = draft.analysis.biomarkers.size,
+                        rawContent = "",
+                        userId = uid,
+                        storagePath = draft.storagePath,
+                        summary = draft.analysis.summary,
+                        extractedJson = biomarkerMaps.toJson(),
+                        fileSizeBytes = draft.fileSizeBytes,
+                        reviewStatus = "verified"
+                    )
+                )
+                val records = draft.analysis.biomarkers.mapIndexedNotNull { index, biomarker ->
+                    biomarker.toHealthRecord(draft.id, index)
+                }
+                if (records.isNotEmpty()) repository.addRecords(records)
+                _uiState.update {
+                    it.copy(
+                        isSavingDocumentReview = false,
+                        documentDraft = null,
+                        isDocumentUploadOpen = false,
+                        notificationMessage = if (records.isEmpty()) {
+                            "Medical report saved. Its extracted values remain in report history and were not added to dated health records."
+                        } else {
+                            "Medical report reviewed and saved with ${records.size} dated health record(s)."
+                        }
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(isSavingDocumentReview = false, documentUploadError = e.message ?: "Could not save the review.")
+                }
+            }
+        }
+    }
+
+    fun downloadMedicalDocument(document: UploadedDocument, onResult: (Uri?, String?) -> Unit) {
+        viewModelScope.launch {
+            try {
+                val uid = activeUserId.value
+                require(uid.isNotBlank() && FirebaseAuth.getInstance().currentUser?.uid == uid) {
+                    "Sign in with the account that owns this report."
+                }
+                require(document.storagePath.startsWith("users/$uid/medical_documents/")) {
+                    "This report does not have a valid private storage path."
+                }
+                val app = getApplication<Application>()
+                val safeName = document.fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").take(120)
+                val directory = File(app.cacheDir, "medical_reports")
+                require(directory.exists() || directory.mkdirs()) { "Could not create a private report cache." }
+                val localFile = File(directory, "${document.id}_$safeName")
+                withTimeout(120_000L) {
+                    FirebaseStorage.getInstance().reference.child(document.storagePath).getFile(localFile).await()
+                }
+                onResult(FileProvider.getUriForFile(app, "${app.packageName}.files", localFile), null)
+            } catch (e: Exception) {
+                onResult(null, e.message ?: "Could not download this report.")
+            }
+        }
+    }
+
+    fun deleteMedicalDocument(document: UploadedDocument, onResult: (Boolean, String) -> Unit) {
+        viewModelScope.launch {
+            try {
+                val uid = activeUserId.value
+                require(uid.isNotBlank() && FirebaseAuth.getInstance().currentUser?.uid == uid) {
+                    "Sign in with the account that owns this report."
+                }
+                require(document.storagePath.startsWith("users/$uid/medical_documents/")) {
+                    "This report does not have a valid private storage path."
+                }
+                try {
+                    FirebaseStorage.getInstance().reference.child(document.storagePath).delete().await()
+                } catch (e: StorageException) {
+                    if (e.errorCode != StorageException.ERROR_OBJECT_NOT_FOUND) throw e
+                }
+                firestoreSyncManager.deleteDocumentMedicalRecords(uid, document.id)
+                firestoreSyncManager.deleteMedicalDocument(uid, document.id)
+                repository.deleteDocument(document.id)
+                onResult(true, "Medical report deleted.")
+            } catch (e: Exception) {
+                onResult(false, e.message ?: "Could not delete this report.")
+            }
+        }
+    }
+
+    private fun extractDocxText(bytes: ByteArray): String {
+        val xml = ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
+            var documentXml: String? = null
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                if (entry.name == "word/document.xml") {
+                    documentXml = readLimited(zip, 2 * 1024 * 1024).toString(Charsets.UTF_8)
+                    break
+                }
+            }
+            documentXml
+        } ?: throw IllegalArgumentException("The DOCX file did not contain readable document text.")
+        return xml
+            .replace(Regex("</w:p\\s*>"), "\n")
+            .replace(Regex("<w:tab[^>]*/>"), "\t")
+            .replace(Regex("<[^>]+>"), " ")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace(Regex("[ \\t]+"), " ")
+            .trim()
+            .take(100_000)
+    }
+
+    private fun readLimited(input: java.io.InputStream, maxBytes: Int): ByteArray {
+        val output = ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
+        val buffer = ByteArray(8 * 1024)
+        var total = 0
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            total += count
+            require(total <= maxBytes) { "Medical report content exceeds the allowed size." }
+            output.write(buffer, 0, count)
+        }
+        return output.toByteArray()
+    }
+
+    private fun ExtractedBiomarker.toFirestoreMap(): Map<String, Any?> = mapOf(
+        "name" to name,
+        "value" to value,
+        "secondaryValue" to secondaryValue,
+        "unit" to unit,
+        "referenceRange" to referenceRange,
+        "collectionDate" to collectionDate,
+        "confidence" to confidence
+    )
+
+    private fun List<Map<String, Any?>>.toJson(): String = JSONArray().apply {
+        forEach { biomarker ->
+            put(JSONObject().apply {
+                biomarker.forEach { (key, value) -> put(key, value ?: JSONObject.NULL) }
+            })
+        }
+    }.toString()
+
+    private fun ExtractedBiomarker.toHealthRecord(documentId: String, index: Int): HealthRecord? {
+        val date = collectionDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() } ?: return null
+        val timestamp = date.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val normalized = name.lowercase(Locale.ROOT)
+        val type = when {
+            ("glucose" in normalized || "blood sugar" in normalized) && unit.equals("mg/dl", true) -> HealthMetricType.BLOOD_GLUCOSE
+            "blood pressure" in normalized && unit.contains("mmhg", true) && secondaryValue != null -> HealthMetricType.BLOOD_PRESSURE
+            ("heart rate" in normalized || "pulse" in normalized) && (unit.contains("bpm", true) || unit.contains("min", true)) -> HealthMetricType.HEART_RATE
+            "weight" in normalized && unit.equals("kg", true) -> HealthMetricType.WEIGHT
+            else -> return null
+        }
+        if (!value.isFinite() || secondaryValue?.isFinite() == false) return null
+        return HealthRecord(
+            id = "document_${documentId}_$index",
+            type = type,
+            value = value,
+            secondaryValue = secondaryValue,
+            unit = unit,
+            timestamp = timestamp,
+            source = DataSource.DOCUMENT_EXTRACTION,
+            note = "Reviewed result from $documentId"
+        )
     }
 
     // Emergency Contacts
