@@ -29,6 +29,7 @@ import com.example.domain.model.HealthPeriod
 import com.example.domain.model.HealthPeriods
 import com.example.domain.model.MetricStatus
 import com.example.domain.model.dailyStepTotalsByDate
+import com.example.domain.model.formatGoalProgressLabel
 import com.example.ui.HealthMindViewModel
 import com.example.ui.components.*
 import com.example.ui.theme.*
@@ -115,6 +116,42 @@ fun ActivityDetailScreen(
                     }
                 }
             }
+            if (uiState.syncState.status in setOf(
+                    com.example.data.repository.HealthConnectSyncStatus.SYNC_ERROR,
+                    com.example.data.repository.HealthConnectSyncStatus.PERMISSION_REQUIRED,
+                    com.example.data.repository.HealthConnectSyncStatus.UNAVAILABLE
+                )
+            ) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = WarmSurface),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = uiState.syncState.message.ifBlank { "Health data is not available yet." },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = {
+                                    if (uiState.syncState.status == com.example.data.repository.HealthConnectSyncStatus.PERMISSION_REQUIRED) {
+                                        viewModel.setHealthConnectSetupOpen(true)
+                                    } else {
+                                        viewModel.syncHealthConnectNow()
+                                    }
+                                }
+                            ) {
+                                Text(if (uiState.syncState.status == com.example.data.repository.HealthConnectSyncStatus.PERMISSION_REQUIRED) "Connect" else "Retry")
+                            }
+                        }
+                    }
+                }
+            }
 
             // Circular Step Progress Ring (real data or empty state)
             item {
@@ -132,7 +169,7 @@ fun ActivityDetailScreen(
                                 2 -> "Monthly Total"
                                 else -> "Steps"
                             },
-                            subText = "${(progressFraction * 100).toInt()}% of %,d".format(goalForTab),
+                            subText = formatGoalProgressLabel(progressFraction, goalForTab),
                             progressColor = CategoryOrange,
                             trackColor = CategoryOrangeBg,
                             size = 190.dp

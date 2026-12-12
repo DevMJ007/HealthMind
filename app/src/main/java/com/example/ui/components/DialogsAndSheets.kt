@@ -428,7 +428,9 @@ fun DocumentUploadDialog(
 fun HealthConnectSetupDialog(
     isOpen: Boolean,
     grantedCategories: Set<HealthMetricType>,
+    includeHealthHistory: Boolean,
     onToggleCategory: (HealthMetricType) -> Unit,
+    onToggleHistory: () -> Unit,
     onConfirmConnect: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -464,7 +466,12 @@ fun HealthConnectSetupDialog(
             }
         },
         text = {
-            Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 430.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
                 Text(
                     text = "HealthMind AI integrates with Android Health Connect using a local-first privacy architecture. Select only the categories you wish to authorize:",
                     style = MaterialTheme.typography.bodySmall,
@@ -493,6 +500,26 @@ fun HealthConnectSetupDialog(
                             color = TextPrimary
                         )
                     }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onToggleHistory)
+                        .padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = includeHealthHistory,
+                        onCheckedChange = { onToggleHistory() },
+                        colors = CheckboxDefaults.colors(checkedColor = PrimaryTerracotta)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Include health records older than 30 days (optional)",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                        color = TextPrimary
+                    )
                 }
             }
         },

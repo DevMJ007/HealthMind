@@ -3,6 +3,7 @@ package com.example
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -26,6 +27,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.health.connect.client.PermissionController
 import com.example.auth.AuthState
 import com.example.domain.model.HealthMetricType
 import com.example.sos.SosActivationState
@@ -102,6 +104,12 @@ fun HealthMindApp(
             }
         )
         return
+    }
+
+    val healthConnectPermissionLauncher = rememberLauncherForActivityResult(
+        contract = PermissionController.createRequestPermissionResultContract()
+    ) {
+        viewModel.onHealthConnectPermissionsResult()
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -309,10 +317,14 @@ fun HealthMindApp(
         HealthConnectSetupDialog(
             isOpen = uiState.isHealthConnectSetupOpen,
             grantedCategories = uiState.syncState.grantedCategories,
+            includeHealthHistory = uiState.includeHealthHistory,
             onToggleCategory = { viewModel.toggleHealthCategoryPermission(it) },
+            onToggleHistory = { viewModel.toggleHealthHistoryPermission() },
             onConfirmConnect = {
                 viewModel.setHealthConnectSetupOpen(false)
-                viewModel.syncHealthConnectNow()
+                viewModel.connectHealthData { missingPermissions ->
+                    healthConnectPermissionLauncher.launch(missingPermissions)
+                }
             },
             onDismiss = { viewModel.setHealthConnectSetupOpen(false) }
         )

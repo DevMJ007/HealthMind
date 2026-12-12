@@ -82,7 +82,7 @@ fun HealthConnectOnboardingStep(
     OnboardingScaffold(
         title = "Health Connect",
         stepLabel = "Step 2 of 4",
-        body = "We read steps, sleep, heart rate, weight, blood pressure, glucose, and SpO₂ only after you approve each type in the official Health Connect permission sheet.",
+        body = "Choose which health data types to share. HealthMind reads recent records by default; access to records older than 30 days is optional.",
         status = status,
         statusMessage = statusMessage,
         onPrimary = {

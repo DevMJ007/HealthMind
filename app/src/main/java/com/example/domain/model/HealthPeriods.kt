@@ -7,12 +7,18 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.time.temporal.WeekFields
+import java.text.NumberFormat
 import java.util.Locale
 
 enum class HealthPeriod(val label: String) {
     DAY("Day"),
     WEEK("Week"),
     MONTH("Month")
+}
+
+fun formatGoalProgressLabel(progressFraction: Float, goal: Long, locale: Locale = Locale.getDefault()): String {
+    val percentage = (progressFraction.coerceIn(0f, 1f) * 100).toInt()
+    return "$percentage% of ${NumberFormat.getIntegerInstance(locale).format(goal.coerceAtLeast(0L))}"
 }
 
 data class HealthPeriodRange(

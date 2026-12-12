@@ -6,8 +6,10 @@ import com.example.domain.model.HealthPeriod
 import com.example.domain.model.HealthPeriods
 import com.example.domain.model.HealthRecord
 import com.example.domain.model.sumStepsInPeriod
+import com.example.domain.model.formatGoalProgressLabel
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Test
@@ -54,6 +56,11 @@ class HealthPeriodsTest {
         )
 
         assertEquals(3_200L, sumStepsInPeriod(records, day))
+    }
+
+    @Test
+    fun goalProgressLabelKeepsPercentLiteralAndFormatsGoal() {
+        assertEquals("45% of 10,000", formatGoalProgressLabel(0.45f, 10_000L, Locale.US))
     }
 
     private fun step(

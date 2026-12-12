@@ -172,7 +172,10 @@ class HealthConnectBridge(private val context: Context) {
         }
     }
 
-    fun getRequiredHealthPermissions(types: Set<HealthMetricType>): Set<String> {
+    fun getRequiredHealthPermissions(
+        types: Set<HealthMetricType>,
+        includeHistory: Boolean = false
+    ): Set<String> {
         val permissions = mutableSetOf<String>()
         for (type in types) {
             when (type) {
@@ -187,10 +190,20 @@ class HealthConnectBridge(private val context: Context) {
                 else -> {}
             }
         }
-        if (HealthMetricType.STEPS in types) {
+        if (includeHistory) {
             permissions.add(HealthPermission.PERMISSION_READ_HEALTH_DATA_HISTORY)
         }
         return permissions
+    }
+
+    /** Return only permissions that Health Connect has not already granted. */
+    suspend fun getMissingHealthPermissions(
+        types: Set<HealthMetricType>,
+        includeHistory: Boolean = false
+    ): Set<String> = withContext(Dispatchers.IO) {
+        val required = getRequiredHealthPermissions(types, includeHistory)
+        val client = healthConnectClient ?: return@withContext required
+        required - client.permissionController.getGrantedPermissions()
     }
 
     fun categoriesFromGrantedPermissions(granted: Set<String>): Set<HealthMetricType> {

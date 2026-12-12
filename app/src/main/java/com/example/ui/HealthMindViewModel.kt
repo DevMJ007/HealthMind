@@ -26,6 +26,7 @@ import com.example.data.settings.SettingsRepository
 import com.example.firebase.FirestoreSyncManager
 import com.example.domain.model.*
 import com.example.healthconnect.HealthConnectBridge
+import com.example.healthconnect.HealthConnectAvailability
 import com.example.healthconnect.HealthConnectConnectionState
 import com.example.healthconnect.HealthSyncOutcome
 import com.example.healthconnect.StepCounterSensorBridge
@@ -37,6 +38,7 @@ import com.google.firebase.storage.FirebaseStorage
 import com.google.firebase.storage.StorageException
 import com.google.firebase.storage.StorageMetadata
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.withContext
@@ -94,6 +96,7 @@ data class UiState(
     val isManualEntryOpen: Boolean = false,
     val isDocumentUploadOpen: Boolean = false,
     val isHealthConnectSetupOpen: Boolean = false,
+    val includeHealthHistory: Boolean = false,
     val isStopSosConfirmOpen: Boolean = false,
     val notificationMessage: String? = null
 )
@@ -498,6 +501,7 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
             if (!showNotifications && lastAttempt != null &&
                 System.currentTimeMillis() - lastAttempt < 60_000L
             ) {
+                refreshGrantedHealthCategories()
                 return@launch
             }
 
@@ -588,6 +592,10 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun toggleHealthHistoryPermission() {
+        _uiState.update { it.copy(includeHealthHistory = !it.includeHealthHistory) }
+    }
+
     // Manual Data Entry
     fun addManualRecord(
         type: HealthMetricType,
@@ -643,12 +651,7 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             val uid = activeUserId.value
             if (uid.isNotBlank() && userMessage != null) {
-                runCatching { persistChatMessage(uid, sessionId, userMessage) }
-                    .onFailure {
-                        _uiState.update { state ->
-                            state.copy(notificationMessage = "This message could not be synced to chat history. The AI request will still continue.")
-                        }
-                    }
+                persistChatMessageBestEffort(uid, sessionId, userMessage, "Your question could not be synced to chat history.")
             }
             val history = _uiState.value.chatMessages.dropLast(1)
             try {
@@ -658,24 +661,85 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                     recentRecords = _uiState.value.records,
                     conversationHistory = history
                 )
-                _uiState.update { it.copy(chatMessages = it.chatMessages + aiMessage, isChatLoading = false) }
+                _uiState.update { it.copy(chatMessages = it.chatMessages + aiMessage) }
                 if (uid.isNotBlank()) {
-                    runCatching { persistChatMessage(uid, sessionId, aiMessage) }
-                        .onFailure {
-                            _uiState.update { state ->
-                                state.copy(notificationMessage = "The reply is shown, but it could not be saved to chat history.")
-                            }
-                        }
+                    persistChatMessageBestEffort(uid, sessionId, aiMessage, "The reply is shown, but it could not be saved to chat history.")
                 }
+            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                _uiState.update {
+                    it.copy(
+                        chatMessages = it.chatMessages + ChatMessage(
+                            sender = MessageSender.AI_ASSISTANT,
+                            text = "The AI request timed out. Check your connection and try again.",
+                            isSafetyVerified = false,
+                            isError = true
+                        )
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                Log.w("HealthMindAI", "AI request failed (${e.javaClass.simpleName}).")
+                val detail = when {
+                    e is kotlinx.coroutines.TimeoutCancellationException -> "The AI request timed out. Check your connection and retry."
+                    e.message?.contains("App Check", ignoreCase = true) == true -> "Firebase App Check rejected this app. Register the debug token or verify the Play Integrity release setup."
+                    e.message?.contains("not enabled", ignoreCase = true) == true -> "Enable Firebase AI Logic for this Firebase project, then retry."
+                    else -> "The AI service could not complete this request (${e.javaClass.simpleName}). Check the network and Firebase AI Logic setup, then retry."
+                }
                 val errorMessage = ChatMessage(
                     sender = MessageSender.AI_ASSISTANT,
-                    text = "I couldn't reach the AI service. Check your connection and try again.",
+                    text = detail,
                     isSafetyVerified = false,
                     isError = true
                 )
                 _uiState.update { it.copy(chatMessages = it.chatMessages + errorMessage, isChatLoading = false) }
+            } finally {
+                _uiState.update { it.copy(isChatLoading = false) }
             }
+        }
+    }
+
+    private fun persistChatMessageBestEffort(
+        userId: String,
+        sessionId: String,
+        message: ChatMessage,
+        failureMessage: String
+    ) {
+        viewModelScope.launch {
+            try {
+                withTimeout(8_000L) { persistChatMessage(userId, sessionId, message) }
+            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                Log.w("HealthMindAI", "Chat history sync timed out.")
+                _uiState.update { state -> state.copy(notificationMessage = failureMessage) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("HealthMindAI", "Chat history sync failed (${e.javaClass.simpleName}).")
+                _uiState.update { state -> state.copy(notificationMessage = failureMessage) }
+            }
+        }
+    }
+
+    private fun documentFailureMessage(error: Exception, uploadCompleted: Boolean): String {
+        if (uploadCompleted) {
+            val detail = when {
+                error is kotlinx.coroutines.TimeoutCancellationException -> "The AI analysis timed out. Check your connection and retry."
+                error.message?.contains("App Check", ignoreCase = true) == true -> "Firebase App Check rejected this app. Verify the registered debug token or Play Integrity setup."
+                else -> "${error.javaClass.simpleName}: the AI service could not read this report."
+            }
+            return "The file uploaded, but analysis did not finish. $detail"
+        }
+        val storageError = error as? StorageException
+        return when (storageError?.errorCode) {
+            StorageException.ERROR_OBJECT_NOT_FOUND -> "Firebase Storage reported that the upload destination does not exist. Check that the configured Firebase Storage bucket is active, then retry."
+            StorageException.ERROR_BUCKET_NOT_FOUND -> "Firebase Storage has no bucket configured for this project. Create or initialize its Storage bucket in Firebase Console."
+            StorageException.ERROR_PROJECT_NOT_FOUND -> "Firebase Storage could not find this project. Check the app's Firebase project configuration."
+            StorageException.ERROR_NOT_AUTHENTICATED -> "Your Firebase session expired. Sign in again, then retry the upload."
+            StorageException.ERROR_NOT_AUTHORIZED -> "Firebase Storage denied this upload. Check that the Storage rules allow the signed-in owner to upload medical reports."
+            StorageException.ERROR_QUOTA_EXCEEDED -> "The Firebase Storage quota or billing limit was reached. Check the project's Storage billing and quota."
+            StorageException.ERROR_RETRY_LIMIT_EXCEEDED -> "The upload timed out. Check your connection and retry."
+            StorageException.ERROR_CANCELED -> "Upload canceled."
+            else -> "The medical report could not be uploaded (${storageError?.errorCode?.let { "Storage error $it" } ?: error.javaClass.simpleName}). Check Firebase Storage setup and retry."
         }
     }
 
@@ -758,8 +822,8 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").take(120).ifBlank { "report" }
                 val storagePath = "users/$uid/medical_documents/$documentId/$safeName"
                 val storageReference = FirebaseStorage.getInstance().reference.child(storagePath)
-                val uploadTask = storageReference.putFile(
-                    uri,
+                val uploadTask = storageReference.putBytes(
+                    bytes,
                     StorageMetadata.Builder().setContentType(mimeType).build()
                 )
                 activeDocumentUpload = uploadTask
@@ -833,14 +897,15 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                     )
                 }
             } catch (e: Exception) {
-                Log.w("MedicalDocument", "Upload or extraction failed (${e.javaClass.simpleName}).")
+                val storageError = e as? StorageException
+                Log.w(
+                    "MedicalDocument",
+                    "Upload or extraction failed (stage=${if (uploadCompleted) "analysis" else "upload"}, type=${e.javaClass.simpleName}, storageCode=${storageError?.errorCode ?: "none"})."
+                )
                 _uiState.update {
                     it.copy(
                         isDocumentUploading = false,
-                        documentUploadError = when {
-                            uploadCompleted -> "The file uploaded, but analysis or report saving failed. Retry to finish processing. ${e.message ?: ""}".trim()
-                            else -> e.message ?: "The medical report could not be uploaded. Try again."
-                        }
+                        documentUploadError = documentFailureMessage(e, uploadCompleted)
                     )
                 }
             } finally {
@@ -1083,6 +1148,55 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
 
     fun setHealthConnectSetupOpen(open: Boolean) {
         _uiState.update { it.copy(isHealthConnectSetupOpen = open) }
+    }
+
+    fun connectHealthData(requestPermission: (Set<String>) -> Unit) {
+        val state = _uiState.value
+        val selected = state.syncState.grantedCategories
+        if (selected.isEmpty()) {
+            _uiState.update { it.copy(notificationMessage = "Select at least one health category to connect.") }
+            return
+        }
+        if (healthConnectBridge.checkAvailability() != HealthConnectAvailability.AVAILABLE) {
+            _uiState.update { it.copy(notificationMessage = "Health Connect is not available on this device. Install or update it, then retry.") }
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val missing = healthConnectBridge.getMissingHealthPermissions(selected, state.includeHealthHistory)
+                if (missing.isNotEmpty()) {
+                    requestPermission(missing)
+                } else {
+                    _uiState.update { it.copy(includeHealthHistory = false) }
+                    refreshGrantedHealthCategories()
+                    syncHealthConnectNow()
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(notificationMessage = e.message ?: "Could not check Health Connect access. Try again.")
+                }
+            }
+        }
+    }
+
+    fun onHealthConnectPermissionsResult() {
+        viewModelScope.launch {
+            val granted = refreshGrantedHealthCategories()
+            _uiState.update { it.copy(includeHealthHistory = false) }
+            if (granted.isEmpty()) {
+                _uiState.update { it.copy(notificationMessage = "No Health Connect categories were granted. You can change this in Health Connect settings.") }
+            } else {
+                syncHealthConnectNow()
+            }
+        }
+    }
+
+    private suspend fun refreshGrantedHealthCategories(): Set<HealthMetricType> {
+        val granted = healthConnectBridge.refreshGrantedPermissionsFromPlatform()
+        _uiState.update { state ->
+            state.copy(syncState = state.syncState.copy(grantedCategories = granted))
+        }
+        return granted
     }
 
     fun setStopSosConfirmOpen(open: Boolean) {
