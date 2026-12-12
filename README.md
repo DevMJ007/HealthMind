@@ -16,7 +16,15 @@ View your app in AI Studio: https://ai.studio/apps/02c9eb44-5cb6-4ca0-a717-e4098
 1. Open Android Studio
 2. Select **Open** and choose the directory containing this project
 3. Allow Android Studio to fix any incompatibilities as it imports the project.
-4. Create a file named `.env` in the project directory and set `GEMINI_API_KEY` in that file to your Gemini API key (see `.env.example` for an example)
-5. Remove this line from the app's `build.gradle.kts` file: `signingConfig = signingConfigs.getByName("debugConfig")`
-6. Run the app on an emulator or physical device
-7. If you have already published your app in AI Studio, please [request upload key reset](https://support.google.com/googleplay/android-developer/answer/9842756#zippy=%2Crequest-an-upload-key-reset) in Google Play Console.
+4. Run the app on an emulator or physical device
+5. If you have already published your app in AI Studio, please [request upload key reset](https://support.google.com/googleplay/android-developer/answer/9842756#zippy=%2Crequest-an-upload-key-reset) in Google Play Console.
+
+## Configure the free AI features
+
+HealthMind uses Firebase AI Logic with the Gemini Developer API. The Android app does not call Google AI Studio directly and does not need a Gemini API key in `.env`.
+
+1. In Firebase Console, open **AI Logic** and enable **Gemini Developer API** for the same Firebase project used by `app/google-services.json`. The `gemini-3.8-flash` model supports the Gemini Developer API free tier.
+2. Debug builds use Firebase App Check's debug provider. Run the app on the test phone, find the `DebugAppCheckProvider` token in Android Studio Logcat, then register that token under **App Check → Apps → Manage debug tokens** in Firebase Console. Do not share or commit this token.
+3. For a production build, use the Play Integrity provider and register the production app in Firebase App Check. Do not distribute a debug APK as a production app.
+
+Firebase AI Logic requests use the Firebase project configuration and App Check. Putting a Google AI Studio key in `.env` does not configure this Firebase SDK.

@@ -752,7 +752,16 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private fun aiFailureMessage(error: Throwable): String {
-        val message = error.message.orEmpty()
+        val causes = mutableListOf<Throwable>()
+        var current: Throwable? = error
+        while (current != null && causes.size < 6) {
+            val cause = current
+            if (causes.any { it === cause }) break
+            causes += cause
+            current = cause.cause
+        }
+        val message = causes.mapNotNull { it.message }.joinToString(" ")
+        val exceptionNames = causes.map { it.javaClass.simpleName }
         val status = Regex("\\b(400|401|403|404|429|500|502|503|504)\\b").find(message)?.value
         val diagnostic = message
             .replace(Regex("(?i)(key|token)=\\S+"), "$1=[redacted]")
@@ -760,15 +769,21 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
             .take(160)
         return when {
             message.contains("App Check", ignoreCase = true) || message.contains("appcheck", ignoreCase = true) ->
-                "Firebase App Check blocked this app. Register the debug App Check token in Firebase Console."
+                "Firebase App Check blocked this request. Register this device's debug token under Firebase Console → App Check → Apps → Manage debug tokens, then retry. Keep the token private."
             status == "403" || message.contains("PERMISSION_DENIED", ignoreCase = true) ->
-                "Firebase AI Logic denied the request. Enable Gemini Developer API in Firebase Console and verify App Check."
+                "Firebase AI Logic denied the request. Enable Firebase AI Logic with Gemini Developer API and register this debug build's App Check token in Firebase Console."
+            exceptionNames.any { it in setOf("APINotConfiguredException", "ServiceDisabledException") } ->
+                "Firebase AI Logic is not enabled for this Firebase project. Enable it with Gemini Developer API in Firebase Console, then retry."
+            exceptionNames.any { it in setOf("InvalidAPIKeyException", "InvalidLocationException") } ->
+                "Firebase rejected the project configuration. Confirm this app uses the matching google-services.json and that Firebase AI Logic is enabled."
             status == "404" || message.contains("NOT_FOUND", ignoreCase = true) ->
                 "Firebase AI Logic could not find the configured model or project setup."
             status == "429" || message.contains("RESOURCE_EXHAUSTED", ignoreCase = true) ->
                 "The Gemini free-tier request limit was reached. Wait for its quota window to reset, then retry."
             status == "503" || message.contains("UNAVAILABLE", ignoreCase = true) ->
                 "Gemini is temporarily unavailable. Wait a moment and retry."
+            "ServerException" in exceptionNames ->
+                "Firebase AI Logic returned a server error. Confirm AI Logic is enabled and this debug build's App Check token is registered in Firebase Console. If both are set, wait briefly and retry."
             message.contains("Unable to resolve host", ignoreCase = true) || message.contains("network", ignoreCase = true) ->
                 "The AI request could not reach the service. Check internet access and retry."
             diagnostic.isNotBlank() -> "AI request failed (${error.javaClass.simpleName}${status?.let { ", HTTP $it" } ?: ""}): $diagnostic"

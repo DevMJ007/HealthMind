@@ -72,6 +72,8 @@ android {
 secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
+  // Firebase AI Logic uses the Firebase project configuration; never package a direct Gemini key.
+  ignoreList.add("GEMINI_API_KEY")
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
 }
 

@@ -214,13 +214,15 @@ ${extractedText?.let { "\nActual text extracted from the selected document:\n$it
         """.trimIndent()
         val content = if (extractedText == null) {
             content {
-                text(prompt)
+                // Firebase AI Logic recommends placing a PDF before its text prompt.
                 inlineData(bytes, mimeType)
+                text(prompt)
             }
         } else {
             content { text(prompt) }
         }
-        val response = withTimeout(60_000L) { model.generateContent(content) }
+        // PDF pages can take longer to process than a normal chat turn.
+        val response = withTimeout(120_000L) { model.generateContent(content) }
         val responseText = response.text?.trim().orEmpty()
         val jsonStart = responseText.indexOf('{')
         val jsonEnd = responseText.lastIndexOf('}')
