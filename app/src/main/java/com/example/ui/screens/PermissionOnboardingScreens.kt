@@ -98,8 +98,24 @@ fun HealthConnectOnboardingStep(
                     onSkip()
                 }
                 HealthConnectAvailability.AVAILABLE -> {
-                    val permissions = bridge.getRequiredHealthPermissions(requestedTypes)
-                    permissionLauncher.launch(permissions)
+                    scope.launch {
+                        val missing = bridge.getMissingHealthPermissions(requestedTypes)
+                        if (missing.isEmpty()) {
+                            val categories = bridge.refreshGrantedPermissionsFromPlatform()
+                            status = if (categories.isNotEmpty()) PermissionStepStatus.GRANTED else PermissionStepStatus.NOT_GRANTED
+                            statusMessage = if (categories.isNotEmpty()) {
+                                "Your existing Health Connect permissions are ready."
+                            } else {
+                                "No Health Connect categories are authorized yet."
+                            }
+                            if (categories.isNotEmpty()) {
+                                viewModel.syncHealthConnectNow(showNotifications = false)
+                                onContinue()
+                            }
+                        } else {
+                            permissionLauncher.launch(missing)
+                        }
+                    }
                 }
             }
         },

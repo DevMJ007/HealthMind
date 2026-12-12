@@ -48,6 +48,7 @@ fun ActivityDetailScreen(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val dailyStepTotal by viewModel.dailyStepTotal.collectAsState()
+    val hourlyStepTotals by viewModel.hourlyStepTotals.collectAsState()
     val goals by viewModel.goals.collectAsState()
     var selectedTab by remember { mutableStateOf(0) }
     val tabs = listOf("Day", "Week", "Month")
@@ -74,10 +75,18 @@ fun ActivityDetailScreen(
     val stepsByDay = storedStepTotalsByDay.toMutableMap()
     if (sensorFallback > 0L) stepsByDay[range.currentDate] = sensorFallback
     val chartDates = (0 until range.elapsedDays.toInt()).map { range.startDate.plusDays(it.toLong()) }
-    val chartValues = chartDates.map { stepsByDay[it] ?: 0L }
+    val isHourlyChart = selectedPeriod == HealthPeriod.DAY
+    val hourlyChartAvailable = hourlyStepTotals.isNotEmpty() && hourlyStepTotals.any { it > 0L }
+    val chartValues = if (isHourlyChart) {
+        hourlyStepTotals
+    } else {
+        chartDates.map { stepsByDay[it] ?: 0L }
+    }
     val maxChartValue = chartValues.maxOrNull()?.coerceAtLeast(1L) ?: 1L
     val chartBars = chartValues.map { it.toFloat() / maxChartValue }
-    val chartLabels = if (chartDates.size <= 1) {
+    val chartLabels = if (isHourlyChart) {
+        listOf("12 AM", "6 AM", "12 PM", "6 PM", "Now")
+    } else if (chartDates.size <= 1) {
         listOf("Today")
     } else {
         listOf(
@@ -225,11 +234,33 @@ fun ActivityDetailScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(18.dp)) {
-                        Text("DAILY STEPS", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = TextSecondary)
-                        Spacer(modifier = Modifier.height(12.dp))
-                        HourlyBarChart(bars = chartBars, labels = chartLabels, barColor = CategoryOrange)
                         Text(
-                            text = "${range.displayLabel()} · local calendar dates",
+                            if (isHourlyChart) "HOURLY STEPS" else "DAILY STEPS",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = TextSecondary
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        if (isHourlyChart && !hourlyChartAvailable) {
+                            Box(
+                                modifier = Modifier.fillMaxWidth().height(100.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    "Hourly breakdown is not available from the connected step source yet.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextTertiary,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        } else {
+                            HourlyBarChart(bars = chartBars, labels = chartLabels, barColor = CategoryOrange)
+                        }
+                        Text(
+                            text = if (isHourlyChart) {
+                                "${range.displayLabel()} · local clock hours"
+                            } else {
+                                "${range.displayLabel()} · local calendar dates"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = TextTertiary,
                             modifier = Modifier.padding(top = 8.dp)

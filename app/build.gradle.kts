@@ -107,7 +107,6 @@ dependencies {
   implementation(libs.firebase.ai)
   implementation(libs.firebase.appcheck.playintegrity)
   implementation(libs.firebase.firestore)
-  implementation(libs.firebase.storage)
   implementation(libs.androidx.health.connect)
 
   // Dependencies for Firebase Auth and Google Sign-In via Credential Manager:

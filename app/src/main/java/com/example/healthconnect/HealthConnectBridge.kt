@@ -10,6 +10,7 @@ import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.*
 import androidx.health.connect.client.request.AggregateRequest
+import androidx.health.connect.client.request.AggregateGroupByDurationRequest
 import androidx.health.connect.client.request.AggregateGroupByPeriodRequest
 import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
@@ -25,6 +26,7 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.Period
 import java.time.Instant
+import java.time.Duration
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.temporal.ChronoUnit
@@ -421,6 +423,41 @@ class HealthConnectBridge(private val context: Context) {
         } catch (e: Exception) {
             Log.w(TAG, "Today's steps read failed: ${e.message}")
             0L
+        }
+    }
+
+    /** Returns Health Connect's deduplicated step totals for each local clock hour today. */
+    suspend fun fetchTodayHourlySteps(): List<Long> = withContext(Dispatchers.IO) {
+        val emptyHours = List(24) { 0L }
+        val client = healthConnectClient ?: return@withContext emptyList()
+        val granted = refreshGrantedPermissionsFromPlatform()
+        if (HealthMetricType.STEPS !in granted) return@withContext emptyList()
+
+        val zone = ZoneId.systemDefault()
+        val startOfDay = LocalDate.now(zone).atStartOfDay(zone).toInstant()
+        val now = Instant.now()
+        if (!now.isAfter(startOfDay)) return@withContext emptyHours
+        try {
+            val buckets = client.aggregateGroupByDuration(
+                AggregateGroupByDurationRequest(
+                    metrics = setOf(StepsRecord.COUNT_TOTAL),
+                    timeRangeFilter = TimeRangeFilter.between(startOfDay, now),
+                    timeRangeSlicer = Duration.ofHours(1)
+                )
+            )
+            val hourlyTotals = MutableList(24) { 0L }
+            buckets.forEach { bucket ->
+                val hour = bucket.startTime.atZone(zone).hour
+                val steps = bucket.result[StepsRecord.COUNT_TOTAL] ?: 0L
+                if (hour in hourlyTotals.indices) hourlyTotals[hour] = steps.coerceAtLeast(0L)
+            }
+            hourlyTotals
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Hourly step permission was revoked: ${e.message}")
+            emptyList()
+        } catch (e: Exception) {
+            Log.w(TAG, "Hourly steps read failed: ${e.javaClass.simpleName}")
+            emptyList()
         }
     }
 

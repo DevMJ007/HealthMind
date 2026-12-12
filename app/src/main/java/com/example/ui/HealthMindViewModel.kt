@@ -34,9 +34,8 @@ import com.example.sos.SosActivationState
 import com.example.sos.SosManager
 import com.example.ui.theme.AppThemeMode
 import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.storage.FirebaseStorage
-import com.google.firebase.storage.StorageException
-import com.google.firebase.storage.StorageMetadata
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -46,7 +45,6 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.tasks.await
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -57,6 +55,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.util.*
 import java.util.zip.ZipInputStream
+import kotlin.coroutines.coroutineContext
 
 data class HealthDimension(
     val title: String,
@@ -118,7 +117,7 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
     // Step tracking bridge - native sensor fallback
     private val stepCounterBridge = StepCounterSensorBridge(application)
     private val healthSyncMutex = Mutex()
-    @Volatile private var activeDocumentUpload: com.google.firebase.storage.UploadTask? = null
+    @Volatile private var activeDocumentUpload: Job? = null
     private var activeChatSessionId = UUID.randomUUID().toString()
     private var loadedChatUserId: String? = null
 
@@ -146,6 +145,9 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
 
     private val _dailyStepTotal = MutableStateFlow(0L)
     val dailyStepTotal: StateFlow<Long> = _dailyStepTotal.asStateFlow()
+
+    private val _hourlyStepTotals = MutableStateFlow<List<Long>>(emptyList())
+    val hourlyStepTotals: StateFlow<List<Long>> = _hourlyStepTotals.asStateFlow()
 
     fun setThemeMode(mode: AppThemeMode) {
         viewModelScope.launch { settingsRepository.setThemeMode(mode) }
@@ -206,15 +208,6 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
      * Never sums both sources.
      */
     suspend fun refreshDailyStepTotal() {
-        val hcToday = repository.getTodayStepsTotalFromRecords()
-        if (hcToday > 0) {
-            stepCounterBridge.publishAuthoritativeDailySteps(
-                hcToday,
-                StepCounterSensorBridge.StepDataSource.HEALTH_CONNECT
-            )
-            _dailyStepTotal.value = hcToday
-            return
-        }
         val liveHc = healthConnectBridge.fetchTodayStepsFromHealthConnect()
         if (liveHc > 0) {
             stepCounterBridge.publishAuthoritativeDailySteps(
@@ -222,6 +215,15 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 StepCounterSensorBridge.StepDataSource.HEALTH_CONNECT
             )
             _dailyStepTotal.value = liveHc
+            return
+        }
+        val cachedHc = repository.getTodayStepsTotalFromRecords()
+        if (cachedHc > 0) {
+            stepCounterBridge.publishAuthoritativeDailySteps(
+                cachedHc,
+                StepCounterSensorBridge.StepDataSource.HEALTH_CONNECT
+            )
+            _dailyStepTotal.value = cachedHc
             return
         }
         stepCounterBridge.clearAuthoritativeOverride()
@@ -467,9 +469,6 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 _uiState.update {
                     it.copy(notificationMessage = "Signed in as ${profile?.displayName ?: "your account"}")
                 }
-                // Complete onboarding automatically after successful Google Sign-In
-                // This allows the user to bypass the manual onboarding flow
-                healthConnectBridge.completeOnboarding()
             } else {
                 _uiState.update {
                     it.copy(notificationMessage = result.exceptionOrNull()?.message ?: "Sign in failed")
@@ -478,17 +477,26 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun signInWithEmail(email: String, name: String, password: String) {
+    fun signInWithEmail(email: String, password: String) {
         viewModelScope.launch {
             val result = authManager.signInWithEmailPassword(email, password)
             if (result.isSuccess) {
                 val profile = result.getOrNull()
                 _uiState.update { it.copy(notificationMessage = "Welcome, ${profile?.displayName}!") }
-                // Complete onboarding automatically after successful Email Sign-In
-                healthConnectBridge.completeOnboarding()
             }
         }
     }
+
+    fun createAccountWithEmail(email: String, name: String, password: String) {
+        viewModelScope.launch {
+            val result = authManager.createAccountWithEmailPassword(email, password, name)
+            if (result.isSuccess) {
+                _uiState.update { it.copy(notificationMessage = "Account created. Welcome to HealthMind!") }
+            }
+        }
+    }
+
+    fun clearAuthError() = authManager.clearAuthError()
 
     fun signOut() {
         authManager.signOut()
@@ -502,6 +510,8 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 System.currentTimeMillis() - lastAttempt < 60_000L
             ) {
                 refreshGrantedHealthCategories()
+                refreshDailyStepTotal()
+                _hourlyStepTotals.value = healthConnectBridge.fetchTodayHourlySteps()
                 return@launch
             }
 
@@ -526,6 +536,11 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 val otherRecords = result.records.filter { it.type != HealthMetricType.STEPS }
                 if (otherRecords.isNotEmpty()) {
                     repository.addRecords(otherRecords)
+                }
+                _hourlyStepTotals.value = if (HealthMetricType.STEPS in result.grantedCategories) {
+                    healthConnectBridge.fetchTodayHourlySteps()
+                } else {
+                    emptyList()
                 }
                 healthConnectBridge.recordSyncCompleted(result.records.size)
                 refreshDailyStepTotal()
@@ -659,7 +674,13 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                     userQuery = query,
                     userBaselines = _uiState.value.baselines.values.toList(),
                     recentRecords = _uiState.value.records,
-                    conversationHistory = history
+                    conversationHistory = history,
+                    currentDailyStepTotal = _dailyStepTotal.value,
+                    dailyStepSource = when (stepCounterBridge.activeSource.value) {
+                        StepCounterSensorBridge.StepDataSource.HEALTH_CONNECT -> "Health Connect"
+                        StepCounterSensorBridge.StepDataSource.DEVICE_SENSOR -> "the phone's step counter"
+                        StepCounterSensorBridge.StepDataSource.NONE -> "the connected step source"
+                    }
                 )
                 _uiState.update { it.copy(chatMessages = it.chatMessages + aiMessage) }
                 if (uid.isNotBlank()) {
@@ -682,9 +703,7 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 Log.w("HealthMindAI", "AI request failed (${e.javaClass.simpleName}).")
                 val detail = when {
                     e is kotlinx.coroutines.TimeoutCancellationException -> "The AI request timed out. Check your connection and retry."
-                    e.message?.contains("App Check", ignoreCase = true) == true -> "Firebase App Check rejected this app. Register the debug token or verify the Play Integrity release setup."
-                    e.message?.contains("not enabled", ignoreCase = true) == true -> "Enable Firebase AI Logic for this Firebase project, then retry."
-                    else -> "The AI service could not complete this request (${e.javaClass.simpleName}). Check the network and Firebase AI Logic setup, then retry."
+                    else -> aiFailureMessage(e)
                 }
                 val errorMessage = ChatMessage(
                     sender = MessageSender.AI_ASSISTANT,
@@ -720,26 +739,40 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    private fun documentFailureMessage(error: Exception, uploadCompleted: Boolean): String {
-        if (uploadCompleted) {
+    private fun documentFailureMessage(error: Exception, reportSavedLocally: Boolean): String {
+        if (reportSavedLocally) {
             val detail = when {
                 error is kotlinx.coroutines.TimeoutCancellationException -> "The AI analysis timed out. Check your connection and retry."
-                error.message?.contains("App Check", ignoreCase = true) == true -> "Firebase App Check rejected this app. Verify the registered debug token or Play Integrity setup."
-                else -> "${error.javaClass.simpleName}: the AI service could not read this report."
+                else -> aiFailureMessage(error)
             }
-            return "The file uploaded, but analysis did not finish. $detail"
+            return "The report was saved on this device, but analysis did not finish. $detail"
         }
-        val storageError = error as? StorageException
-        return when (storageError?.errorCode) {
-            StorageException.ERROR_OBJECT_NOT_FOUND -> "Firebase Storage reported that the upload destination does not exist. Check that the configured Firebase Storage bucket is active, then retry."
-            StorageException.ERROR_BUCKET_NOT_FOUND -> "Firebase Storage has no bucket configured for this project. Create or initialize its Storage bucket in Firebase Console."
-            StorageException.ERROR_PROJECT_NOT_FOUND -> "Firebase Storage could not find this project. Check the app's Firebase project configuration."
-            StorageException.ERROR_NOT_AUTHENTICATED -> "Your Firebase session expired. Sign in again, then retry the upload."
-            StorageException.ERROR_NOT_AUTHORIZED -> "Firebase Storage denied this upload. Check that the Storage rules allow the signed-in owner to upload medical reports."
-            StorageException.ERROR_QUOTA_EXCEEDED -> "The Firebase Storage quota or billing limit was reached. Check the project's Storage billing and quota."
-            StorageException.ERROR_RETRY_LIMIT_EXCEEDED -> "The upload timed out. Check your connection and retry."
-            StorageException.ERROR_CANCELED -> "Upload canceled."
-            else -> "The medical report could not be uploaded (${storageError?.errorCode?.let { "Storage error $it" } ?: error.javaClass.simpleName}). Check Firebase Storage setup and retry."
+        return error.message?.takeIf { it.isNotBlank() }
+            ?: "Android Files could not open the selected report. Select it again and retry."
+    }
+
+    private fun aiFailureMessage(error: Throwable): String {
+        val message = error.message.orEmpty()
+        val status = Regex("\\b(400|401|403|404|429|500|502|503|504)\\b").find(message)?.value
+        val diagnostic = message
+            .replace(Regex("(?i)(key|token)=\\S+"), "$1=[redacted]")
+            .replace(Regex("[\\r\\n\\t]+"), " ")
+            .take(160)
+        return when {
+            message.contains("App Check", ignoreCase = true) || message.contains("appcheck", ignoreCase = true) ->
+                "Firebase App Check blocked this app. Register the debug App Check token in Firebase Console."
+            status == "403" || message.contains("PERMISSION_DENIED", ignoreCase = true) ->
+                "Firebase AI Logic denied the request. Enable Gemini Developer API in Firebase Console and verify App Check."
+            status == "404" || message.contains("NOT_FOUND", ignoreCase = true) ->
+                "Firebase AI Logic could not find the configured model or project setup."
+            status == "429" || message.contains("RESOURCE_EXHAUSTED", ignoreCase = true) ->
+                "The Gemini free-tier request limit was reached. Wait for its quota window to reset, then retry."
+            status == "503" || message.contains("UNAVAILABLE", ignoreCase = true) ->
+                "Gemini is temporarily unavailable. Wait a moment and retry."
+            message.contains("Unable to resolve host", ignoreCase = true) || message.contains("network", ignoreCase = true) ->
+                "The AI request could not reach the service. Check internet access and retry."
+            diagnostic.isNotBlank() -> "AI request failed (${error.javaClass.simpleName}${status?.let { ", HTTP $it" } ?: ""}): $diagnostic"
+            else -> "The AI service could not complete this request (${error.javaClass.simpleName}). Check Firebase AI Logic setup and retry."
         }
     }
 
@@ -795,7 +828,7 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         mimeType: String
     ) {
         if (_uiState.value.isDocumentUploading) return
-        viewModelScope.launch {
+        val uploadJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             _uiState.update {
                 it.copy(
                     isDocumentUploading = true,
@@ -804,7 +837,8 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                     documentDraft = null
                 )
             }
-            var uploadCompleted = false
+            var reportSavedLocally = false
+            var analysisFailed = false
             try {
                 val uid = activeUserId.value
                 val firebaseUid = FirebaseAuth.getInstance().currentUser?.uid
@@ -819,22 +853,13 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 require(bytes.isNotEmpty()) { "The selected medical report is empty." }
 
+                _uiState.update { it.copy(documentUploadProgress = 0.2f) }
                 val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").take(120).ifBlank { "report" }
-                val storagePath = "users/$uid/medical_documents/$documentId/$safeName"
-                val storageReference = FirebaseStorage.getInstance().reference.child(storagePath)
-                val uploadTask = storageReference.putBytes(
-                    bytes,
-                    StorageMetadata.Builder().setContentType(mimeType).build()
-                )
-                activeDocumentUpload = uploadTask
-                uploadTask.addOnProgressListener { snapshot ->
-                    val progress = if (snapshot.totalByteCount > 0L) {
-                        snapshot.bytesTransferred.toFloat() / snapshot.totalByteCount.toFloat()
-                    } else 0f
-                    _uiState.update { it.copy(documentUploadProgress = progress.coerceIn(0f, 1f)) }
-                }
-                withTimeout(120_000L) { uploadTask.await() }
-                uploadCompleted = true
+                val safeUid = uid.replace(Regex("[^A-Za-z0-9_-]"), "_")
+                val safeDocumentId = documentId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(80)
+                val storagePath = "medical_reports/$safeUid/${safeDocumentId}_$safeName"
+                val localFile = resolveLocalReportFile(uid, storagePath)
+                _uiState.update { it.copy(documentUploadProgress = 0.45f) }
 
                 val extractedText = when {
                     mimeType == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> extractDocxText(bytes)
@@ -847,24 +872,25 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                         biomarkers = emptyList()
                     )
                 } else {
-                    aiEngine.extractDocument(fileName, mimeType, bytes, extractedText)
+                    try {
+                        aiEngine.extractDocument(fileName, mimeType, bytes, extractedText)
+                    } catch (e: Exception) {
+                        analysisFailed = true
+                        throw e
+                    }
                 }
+                _uiState.update { it.copy(documentUploadProgress = 0.85f) }
+                withContext(Dispatchers.IO) {
+                    val directory = localFile.parentFile
+                    require(directory != null && (directory.exists() || directory.mkdirs())) {
+                        "Could not create private report storage on this device."
+                    }
+                    localFile.writeBytes(bytes)
+                }
+                reportSavedLocally = true
 
                 val createdAt = System.currentTimeMillis()
                 val biomarkerMaps = analysis.biomarkers.map { it.toFirestoreMap() }
-                val metadata = mapOf(
-                    "id" to documentId,
-                    "userId" to uid,
-                    "fileName" to fileName,
-                    "mimeType" to mimeType,
-                    "fileSizeBytes" to bytes.size.toLong(),
-                    "storagePath" to storagePath,
-                    "uploadedAt" to createdAt,
-                    "summary" to analysis.summary,
-                    "extractedBiomarkers" to biomarkerMaps,
-                    "reviewStatus" to "pending_review"
-                )
-                firestoreSyncManager.saveMedicalDocument(uid, documentId, metadata)
                 repository.addDocument(
                     HealthDocumentEntity(
                         id = documentId,
@@ -896,27 +922,35 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                         )
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                val storageError = e as? StorageException
                 Log.w(
                     "MedicalDocument",
-                    "Upload or extraction failed (stage=${if (uploadCompleted) "analysis" else "upload"}, type=${e.javaClass.simpleName}, storageCode=${storageError?.errorCode ?: "none"})."
+                    "Local save or extraction failed (stage=${if (reportSavedLocally) "analysis" else "read"}, type=${e.javaClass.simpleName})."
                 )
                 _uiState.update {
                     it.copy(
-                        isDocumentUploading = false,
-                        documentUploadError = documentFailureMessage(e, uploadCompleted)
+                        documentUploadError = if (analysisFailed) {
+                            "AI analysis did not finish, so the report has not been saved to history. ${aiFailureMessage(e)}"
+                        } else {
+                            documentFailureMessage(e, reportSavedLocally)
+                        }
                     )
                 }
             } finally {
-                activeDocumentUpload = null
+                val currentJob = coroutineContext[Job]
+                if (activeDocumentUpload === currentJob) activeDocumentUpload = null
+                _uiState.update { it.copy(isDocumentUploading = false) }
             }
         }
+        activeDocumentUpload = uploadJob
+        uploadJob.start()
     }
 
     fun cancelDocumentUpload() {
         activeDocumentUpload?.cancel()
-        _uiState.update { it.copy(isDocumentUploading = false, documentUploadError = "Upload canceled.") }
+        _uiState.update { it.copy(isDocumentUploading = false, documentUploadError = "Report analysis canceled.") }
     }
 
     fun confirmDocumentReview() {
@@ -930,15 +964,6 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                     "Your Firebase sign-in changed. Sign in again to save this report."
                 }
                 val biomarkerMaps = draft.analysis.biomarkers.map { it.toFirestoreMap() }
-                firestoreSyncManager.saveMedicalDocument(
-                    uid,
-                    draft.id,
-                    mapOf(
-                        "reviewStatus" to "verified",
-                        "verifiedAt" to System.currentTimeMillis(),
-                        "extractedBiomarkers" to biomarkerMaps
-                    )
-                )
                 repository.addDocument(
                     HealthDocumentEntity(
                         id = draft.id,
@@ -986,16 +1011,10 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 require(uid.isNotBlank() && FirebaseAuth.getInstance().currentUser?.uid == uid) {
                     "Sign in with the account that owns this report."
                 }
-                require(document.storagePath.startsWith("users/$uid/medical_documents/")) {
-                    "This report does not have a valid private storage path."
-                }
                 val app = getApplication<Application>()
-                val safeName = document.fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").take(120)
-                val directory = File(app.cacheDir, "medical_reports")
-                require(directory.exists() || directory.mkdirs()) { "Could not create a private report cache." }
-                val localFile = File(directory, "${document.id}_$safeName")
-                withTimeout(120_000L) {
-                    FirebaseStorage.getInstance().reference.child(document.storagePath).getFile(localFile).await()
+                val localFile = resolveLocalReportFile(uid, document.storagePath)
+                require(localFile.isFile) {
+                    "This report is not saved on this device. Older cloud-only reports must be selected and saved again."
                 }
                 onResult(FileProvider.getUriForFile(app, "${app.packageName}.files", localFile), null)
             } catch (e: Exception) {
@@ -1011,22 +1030,35 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 require(uid.isNotBlank() && FirebaseAuth.getInstance().currentUser?.uid == uid) {
                     "Sign in with the account that owns this report."
                 }
-                require(document.storagePath.startsWith("users/$uid/medical_documents/")) {
-                    "This report does not have a valid private storage path."
-                }
-                try {
-                    FirebaseStorage.getInstance().reference.child(document.storagePath).delete().await()
-                } catch (e: StorageException) {
-                    if (e.errorCode != StorageException.ERROR_OBJECT_NOT_FOUND) throw e
+                val localFile = resolveLocalReportFile(uid, document.storagePath)
+                if (localFile.exists() && !localFile.delete()) {
+                    throw IllegalStateException("Could not delete the report file from this device.")
                 }
                 firestoreSyncManager.deleteDocumentMedicalRecords(uid, document.id)
-                firestoreSyncManager.deleteMedicalDocument(uid, document.id)
                 repository.deleteDocument(document.id)
                 onResult(true, "Medical report deleted.")
             } catch (e: Exception) {
                 onResult(false, e.message ?: "Could not delete this report.")
             }
         }
+    }
+
+    private fun resolveLocalReportFile(uid: String, storagePath: String): File {
+        val safeUid = uid.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        val prefix = "medical_reports/$safeUid/"
+        require(storagePath.startsWith(prefix)) {
+            "This report is not stored in the private on-device report folder."
+        }
+        val fileName = storagePath.removePrefix(prefix)
+        require(fileName.isNotBlank() && !fileName.contains('/') && !fileName.contains('\\') && ".." !in fileName) {
+            "This report has an invalid local file path."
+        }
+        val directory = File(getApplication<Application>().filesDir, "medical_reports/$safeUid").canonicalFile
+        val file = File(directory, fileName).canonicalFile
+        require(file.path.startsWith(directory.path + File.separator)) {
+            "This report path is outside the private report folder."
+        }
+        return file
     }
 
     private fun extractDocxText(bytes: ByteArray): String {
@@ -1147,7 +1179,19 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun setHealthConnectSetupOpen(open: Boolean) {
-        _uiState.update { it.copy(isHealthConnectSetupOpen = open) }
+        if (!open) {
+            _uiState.update { it.copy(isHealthConnectSetupOpen = false) }
+            return
+        }
+        viewModelScope.launch {
+            val granted = refreshGrantedHealthCategories()
+            _uiState.update {
+                it.copy(
+                    isHealthConnectSetupOpen = true,
+                    syncState = it.syncState.copy(grantedCategories = granted)
+                )
+            }
+        }
     }
 
     fun connectHealthData(requestPermission: (Set<String>) -> Unit) {

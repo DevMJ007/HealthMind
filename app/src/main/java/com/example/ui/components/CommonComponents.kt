@@ -284,22 +284,43 @@ fun HourlyBarChart(
     labels: List<String> = listOf("12 AM", "6 AM", "12 PM", "6 PM", "12 AM")
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(100.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Bottom
-        ) {
-            bars.forEach { fraction ->
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(horizontal = 2.dp)
-                        .fillMaxHeight(fraction.coerceIn(0f, 1f))
-                        .clip(RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp))
-                        .background(barColor)
-                )
+        Box(modifier = Modifier.fillMaxWidth().height(112.dp)) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val gridColor = TextTertiary.copy(alpha = 0.16f)
+                for (line in 0..3) {
+                    val y = size.height * line / 3f
+                    drawLine(
+                        color = gridColor,
+                        start = Offset(0f, y),
+                        end = Offset(size.width, y),
+                        strokeWidth = 1.dp.toPx()
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxSize(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Bottom
+            ) {
+                bars.forEach { fraction ->
+                    Column(
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Bottom
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(0.56f)
+                                .fillMaxHeight(fraction.coerceIn(0f, 1f))
+                                .clip(RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp))
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(barColor.copy(alpha = 0.68f), barColor)
+                                    )
+                                )
+                        )
+                    }
+                }
             }
         }
         Spacer(modifier = Modifier.height(6.dp))

@@ -11,7 +11,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Spa
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -41,17 +40,15 @@ fun AuthScreen(
 
     val isLoading = authState is AuthState.Loading
     val activity = LocalActivity.current
-    var showPhoneAuth by remember { mutableStateOf(false) }
+    var isCreatingAccount by remember { mutableStateOf(false) }
+    var email by remember { mutableStateOf("") }
+    var name by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
 
     LaunchedEffect(authState) {
         if (authState is AuthState.Error) {
             snackbarHostState.showSnackbar((authState as AuthState.Error).message)
         }
-    }
-
-    if (showPhoneAuth) {
-        PhoneAuthScreen(viewModel = viewModel, onBack = { showPhoneAuth = false })
-        return
     }
 
     Scaffold(
@@ -119,7 +116,10 @@ fun AuthScreen(
                             activity?.let { viewModel.signInWithGoogle(it) }
                         },
                         enabled = !isLoading && activity != null,
-                        colors = ButtonDefaults.buttonColors(containerColor = PrimaryTerracotta),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = PrimaryTerracotta,
+                            disabledContainerColor = PrimaryTerracotta.copy(alpha = 0.68f)
+                        ),
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -142,11 +142,15 @@ fun AuthScreen(
                             }
                             Spacer(modifier = Modifier.width(12.dp))
                             if (isLoading) {
-                                CircularProgressIndicator(
-                                    color = WarmSurface,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(20.dp)
-                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    CircularProgressIndicator(
+                                        color = WarmSurface,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Text("Signing in…", fontWeight = FontWeight.Bold)
+                                }
                             } else {
                                 Text("Continue with Google", fontWeight = FontWeight.Bold)
                             }
@@ -163,55 +167,29 @@ fun AuthScreen(
                         HorizontalDivider(modifier = Modifier.weight(1f), color = WarmBorder)
                     }
 
-                    // Phone number sign-in (secondary)
-                    OutlinedButton(
-                        onClick = { showPhoneAuth = true },
-                        enabled = !isLoading,
-                        shape = RoundedCornerShape(14.dp),
-                        border = ButtonDefaults.outlinedButtonBorder.copy(
-                            brush = androidx.compose.ui.graphics.Brush.linearGradient(listOf(WarmBorder, WarmBorder))
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(52.dp)
-                            .testTag("phone_sign_in_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Phone,
-                            contentDescription = null,
-                            tint = PrimaryTerracotta,
-                            modifier = Modifier.size(20.dp)
+                    if (isCreatingAccount) {
+                        OutlinedTextField(
+                            value = name,
+                            onValueChange = { name = it; viewModel.clearAuthError() },
+                            label = { Text("Your name") },
+                            leadingIcon = {
+                                Icon(imageVector = Icons.Default.Person, contentDescription = null, tint = PrimaryTerracotta)
+                            },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Text,
+                                imeAction = ImeAction.Next
+                            ),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("auth_name_input")
                         )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text("Continue with Phone Number", fontWeight = FontWeight.Bold, color = TextPrimary)
                     }
-
-                    // Email sign-in (secondary)
-                    var email by remember { mutableStateOf("") }
-                    var name by remember { mutableStateOf("") }
-                    var password by remember { mutableStateOf("") }
-
-                    OutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it },
-                        label = { Text("Your name") },
-                        leadingIcon = {
-                            Icon(imageVector = Icons.Default.Person, contentDescription = null, tint = PrimaryTerracotta)
-                        },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Text,
-                            imeAction = ImeAction.Next
-                        ),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("auth_name_input")
-                    )
 
                     OutlinedTextField(
                         value = email,
-                        onValueChange = { email = it },
+                        onValueChange = { email = it; viewModel.clearAuthError() },
                         label = { Text("Email") },
                         leadingIcon = {
                             Icon(imageVector = Icons.Default.Email, contentDescription = null, tint = PrimaryTerracotta)
@@ -229,7 +207,7 @@ fun AuthScreen(
 
                     OutlinedTextField(
                         value = password,
-                        onValueChange = { password = it },
+                        onValueChange = { password = it; viewModel.clearAuthError() },
                         label = { Text("Password") },
                         leadingIcon = {
                             Icon(imageVector = Icons.Default.Lock, contentDescription = null, tint = PrimaryTerracotta)
@@ -247,8 +225,15 @@ fun AuthScreen(
                     )
 
                     Button(
-                        onClick = { viewModel.signInWithEmail(email.trim(), name.trim(), password) },
-                        enabled = !isLoading && email.isNotBlank() && name.isNotBlank() && password.isNotBlank(),
+                        onClick = {
+                            if (isCreatingAccount) {
+                                viewModel.createAccountWithEmail(email.trim(), name.trim(), password)
+                            } else {
+                                viewModel.signInWithEmail(email.trim(), password)
+                            }
+                        },
+                        enabled = !isLoading && email.isNotBlank() && password.length >= 6 &&
+                            (!isCreatingAccount || name.isNotBlank()),
                         colors = ButtonDefaults.buttonColors(containerColor = PrimaryTerracotta),
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
@@ -263,9 +248,31 @@ fun AuthScreen(
                                 modifier = Modifier.size(20.dp)
                             )
                         } else {
-                            Text("Sign in with Email", fontWeight = FontWeight.Bold)
+                            Text(if (isCreatingAccount) "Create account" else "Sign in with Email", fontWeight = FontWeight.Bold)
                         }
                     }
+
+                    TextButton(
+                        onClick = {
+                            isCreatingAccount = !isCreatingAccount
+                            viewModel.clearAuthError()
+                        },
+                        enabled = !isLoading,
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                    ) {
+                        Text(
+                            if (isCreatingAccount) "Already have an account? Sign in" else "New here? Create an account",
+                            color = PrimaryTerracotta
+                        )
+                    }
+
+                    Text(
+                        "Phone verification uses paid SMS in Firebase, so this no-cost setup uses Google or email sign-in.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextTertiary,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
 
                     if (authState is AuthState.Error) {
                         Text(
@@ -282,7 +289,7 @@ fun AuthScreen(
             Spacer(modifier = Modifier.height(16.dp))
 
             Text(
-                text = "Your data stays private, encrypted, and isolated to your personal account.",
+                text = "Medical reports stay in this app's private storage on your device.",
                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
                 color = TextTertiary,
                 textAlign = TextAlign.Center

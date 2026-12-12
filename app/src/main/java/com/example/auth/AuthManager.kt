@@ -21,6 +21,8 @@ import com.google.firebase.auth.PhoneAuthProvider
 import com.google.firebase.auth.UserProfileChangeRequest
 import com.google.firebase.auth.FirebaseAuth.AuthStateListener
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,6 +31,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -77,6 +80,7 @@ class AuthManager(private val context: Context) {
 
     private val googleSignInMutex = Mutex()
     private var authStateListener: AuthStateListener? = null
+    private val authIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     init {
         try {
@@ -317,70 +321,73 @@ class AuthManager(private val context: Context) {
         }
         _authState.value = AuthState.Loading
         try {
-            val auth = firebaseAuth
-                ?: return Result.failure(Exception("Firebase Authentication is not available on this device."))
+            val profile = withTimeout(45_000L) {
+                val auth = firebaseAuth
+                    ?: throw IllegalStateException("Firebase Authentication is not available on this device.")
 
-            val webClientId = getWebClientId()
-            if (webClientId.isNullOrEmpty()) {
-                return Result.failure(Exception(
-                    "Google Sign-In is not configured. In Firebase Console, enable Google sign-in, register this app's SHA-1 fingerprint, and re-download google-services.json."
-                ))
-            }
-
-            val rawNonce = UUID.randomUUID().toString()
-            val md = MessageDigest.getInstance("SHA-256")
-            val hashedNonce = md.digest(rawNonce.toByteArray()).fold("") { str, it -> str + "%02x".format(it) }
-
-            val googleIdOption = GetSignInWithGoogleOption.Builder(webClientId)
-                .setNonce(hashedNonce)
-                .build()
-
-            val request = GetCredentialRequest.Builder()
-                .addCredentialOption(googleIdOption)
-                .build()
-
-            val credentialResult: GetCredentialResponse = try {
-                withContext(Dispatchers.Main) {
-                    credentialManager.getCredential(context = activity, request = request)
-                }
-            } catch (e: GetCredentialCancellationException) {
-                return Result.failure(Exception("Google Sign-In was cancelled."))
-            } catch (e: Exception) {
-                Log.w("AuthManager", "Google credential request failed: ${e.message}")
-                return Result.failure(
-                    Exception(
-                        e.message?.takeIf { it.isNotBlank() }
-                            ?: "Google Sign-In failed. Check your network connection and Google account setup."
+                val webClientId = getWebClientId()
+                    ?: throw IllegalStateException(
+                        "Google Sign-In is not configured. Enable Google sign-in in Firebase, add this app's SHA-1, and refresh google-services.json."
                     )
-                )
+
+                val rawNonce = UUID.randomUUID().toString()
+                val hashedNonce = MessageDigest.getInstance("SHA-256")
+                    .digest(rawNonce.toByteArray())
+                    .joinToString("") { "%02x".format(it) }
+                val request = GetCredentialRequest.Builder()
+                    .addCredentialOption(
+                        GetSignInWithGoogleOption.Builder(webClientId)
+                            .setNonce(hashedNonce)
+                            .build()
+                    )
+                    .build()
+
+                val credentialResult: GetCredentialResponse = try {
+                    withContext(Dispatchers.Main) {
+                        credentialManager.getCredential(context = activity, request = request)
+                    }
+                } catch (e: GetCredentialCancellationException) {
+                    throw IllegalStateException("Google Sign-In was cancelled.", e)
+                }
+                if (credentialResult.credential.type != GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+                    throw IllegalStateException("Google returned an unexpected sign-in credential.")
+                }
+
+                val googleIdTokenCredential = GoogleIdTokenCredential.createFrom(credentialResult.credential.data)
+                val idToken = googleIdTokenCredential.idToken
+                if (idToken.isBlank()) {
+                    throw IllegalStateException("Google did not return a valid ID token. Check OAuth configuration.")
+                }
+
+                val fbUser = auth.signInWithCredential(GoogleAuthProvider.getCredential(idToken, null))
+                    .await()
+                    .user
+                    ?: throw IllegalStateException("Firebase sign-in completed without a user profile.")
+                fbUser.toUserProfile()
             }
-
-            if (credentialResult.credential.type != GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
-                return Result.failure(Exception("Unexpected credential type returned from Google Sign-In."))
-            }
-
-            val googleIdTokenCredential = GoogleIdTokenCredential.createFrom(credentialResult.credential.data)
-            val idToken = googleIdTokenCredential.idToken
-            if (idToken.isNullOrEmpty()) {
-                return Result.failure(Exception("Google did not return a valid ID token. Check OAuth client configuration."))
-            }
-
-            val authCredential = GoogleAuthProvider.getCredential(idToken, null)
-            val fbAuthResult = auth.signInWithCredential(authCredential).await()
-            val fbUser = fbAuthResult.user
-                ?: return Result.failure(Exception("Firebase sign-in completed but no user profile was returned."))
-
-            val profile = fbUser.toUserProfile()
             completeAuthentication(profile)
             Result.success(profile)
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            val message = "Google sign-in took too long. Check the connection and Firebase Authentication setup, then retry."
+            _authState.value = AuthState.Error(message)
+            Result.failure(IllegalStateException(message, e))
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
+            Log.w("AuthManager", "Google sign-in failed (${e.javaClass.simpleName}).")
+            val rawMessage = e.message.orEmpty()
             val message = when {
-                e.message?.contains("network", ignoreCase = true) == true ->
-                    "Network error during sign-in. Check your connection and try again."
-                else -> e.message ?: "Google Sign-In failed."
+                rawMessage.contains("network", ignoreCase = true) -> "Network error during sign-in. Check your connection and try again."
+                rawMessage.contains("cancel", ignoreCase = true) -> "Google Sign-In was cancelled."
+                rawMessage.contains("operation-not-allowed", ignoreCase = true) ||
+                    rawMessage.contains("provider is disabled", ignoreCase = true) ->
+                    "Google sign-in is disabled in Firebase Authentication. Enable the Google provider in Firebase Console and retry."
+                rawMessage.contains("developer error", ignoreCase = true) || rawMessage.contains("10:", ignoreCase = true) ->
+                    "Google sign-in configuration is incomplete. Check the app SHA-1, Google provider, and refreshed google-services.json."
+                else -> rawMessage.takeIf { it.isNotBlank() } ?: "Google Sign-In failed. Check Firebase setup and retry."
             }
             _authState.value = AuthState.Error(message)
-            Result.failure(Exception(message))
+            Result.failure(IllegalStateException(message, e))
         } finally {
             if (_authState.value is AuthState.Loading) {
                 _authState.value = AuthState.Idle
@@ -400,34 +407,38 @@ class AuthManager(private val context: Context) {
                 cleanEmail.substringBefore("@").replaceFirstChar { it.uppercase() }
             }
             val auth = firebaseAuth
-
-            val profile = if (auth != null) {
-                val authResult = auth.createUserWithEmailAndPassword(cleanEmail, password).await()
-                val fbUser = authResult.user ?: throw Exception("Account created, but no user profile was returned.")
-                try {
-                    fbUser.updateProfile(
-                        UserProfileChangeRequest.Builder()
-                            .setDisplayName(cleanName)
-                            .build()
-                    ).await()
-                } catch (e: Exception) {
-                    Log.w("AuthManager", "Could not update Firebase display name: ${e.message}")
-                }
-                UserProfile(
-                    uid = fbUser.uid,
-                    displayName = cleanName,
-                    email = fbUser.email ?: cleanEmail,
-                    photoUrl = fbUser.photoUrl?.toString(),
-                    provider = "password"
-                )
-            } else {
-                createLocalEmailProfile(cleanEmail, cleanName)
+                ?: throw IllegalStateException("Firebase Authentication is not initialized. Check google-services.json.")
+            val authResult = auth.createUserWithEmailAndPassword(cleanEmail, password).await()
+            val fbUser = authResult.user ?: throw Exception("Account created, but no user profile was returned.")
+            try {
+                fbUser.updateProfile(
+                    UserProfileChangeRequest.Builder()
+                        .setDisplayName(cleanName)
+                        .build()
+                ).await()
+            } catch (e: Exception) {
+                Log.w("AuthManager", "Could not update Firebase display name: ${e.javaClass.simpleName}")
             }
+            val profile = UserProfile(
+                uid = fbUser.uid,
+                displayName = cleanName,
+                email = fbUser.email ?: cleanEmail,
+                photoUrl = fbUser.photoUrl?.toString(),
+                provider = "password"
+            )
 
             completeAuthentication(profile)
         } catch (e: Exception) {
-            _authState.value = AuthState.Error(e.message ?: "Could not create account")
-            Result.failure(e)
+            val message = when {
+                e.message?.contains("email address is already in use", ignoreCase = true) == true ||
+                    e.message?.contains("email-already-in-use", ignoreCase = true) == true ->
+                    "This email already has an account. Sign in, or use Google if that is how you registered."
+                e.message?.contains("weak password", ignoreCase = true) == true ->
+                    "Choose a password with at least 6 characters."
+                else -> e.message ?: "Could not create account. Check your connection and try again."
+            }
+            _authState.value = AuthState.Error(message)
+            Result.failure(IllegalStateException(message, e))
         }
     }
 
@@ -439,64 +450,47 @@ class AuthManager(private val context: Context) {
         try {
             val cleanEmail = email.trim()
             val auth = firebaseAuth
-
-            val profile = if (auth != null) {
-                val authResult = auth.signInWithEmailAndPassword(cleanEmail, password).await()
-                val fbUser = authResult.user ?: throw Exception("No matching account was found.")
-                UserProfile(
-                    uid = fbUser.uid,
-                    displayName = fbUser.displayName ?: fbUser.email?.substringBefore("@") ?: "Health User",
-                    email = fbUser.email ?: cleanEmail,
-                    photoUrl = fbUser.photoUrl?.toString(),
-                    provider = "password"
-                )
-            } else {
-                createLocalEmailProfile(
-                    email = cleanEmail,
-                    name = cleanEmail.substringBefore("@").replaceFirstChar { it.uppercase() }
-                )
-            }
-
-            completeAuthentication(profile)
-        } catch (e: Exception) {
-            _authState.value = AuthState.Error(e.message ?: "Sign in failed")
-            Result.failure(e)
-        }
-    }
-
-    suspend fun signInWithCustomGoogleAccount(email: String, name: String): Result<UserProfile> = withContext(Dispatchers.IO) {
-        _authState.value = AuthState.Loading
-        try {
-            val cleanEmail = email.trim()
-            val cleanName = if (name.isNotBlank()) name.trim() else cleanEmail.substringBefore("@").replaceFirstChar { it.uppercase() }
+                ?: throw IllegalStateException("Firebase Authentication is not initialized. Check google-services.json.")
+            val authResult = auth.signInWithEmailAndPassword(cleanEmail, password).await()
+            val fbUser = authResult.user ?: throw Exception("No matching account was found.")
             val profile = UserProfile(
-                uid = "usr_" + UUID.nameUUIDFromBytes(cleanEmail.toByteArray()).toString().substring(0, 12),
-                displayName = cleanName,
-                email = cleanEmail,
-                photoUrl = null
+                uid = fbUser.uid,
+                displayName = fbUser.displayName ?: fbUser.email?.substringBefore("@") ?: "Health User",
+                email = fbUser.email ?: cleanEmail,
+                photoUrl = fbUser.photoUrl?.toString(),
+                provider = "password"
             )
+
             completeAuthentication(profile)
         } catch (e: Exception) {
-            _authState.value = AuthState.Error(e.message ?: "Sign in failed")
-            Result.failure(e)
+            val message = when {
+                e.message?.contains("invalid-credential", ignoreCase = true) == true ||
+                    e.message?.contains("supplied auth credential", ignoreCase = true) == true ||
+                    e.message?.contains("wrong-password", ignoreCase = true) == true ||
+                    e.message?.contains("no user record", ignoreCase = true) == true ->
+                    "Email or password did not match. If this account was created with Google, use Continue with Google."
+                else -> e.message ?: "Sign in failed. Check your email and password."
+            }
+            _authState.value = AuthState.Error(message)
+            Result.failure(IllegalStateException(message, e))
         }
-    }
-
-    private fun createLocalEmailProfile(email: String, name: String): UserProfile {
-        return UserProfile(
-            uid = "usr_" + UUID.nameUUIDFromBytes(email.toByteArray()).toString().substring(0, 12),
-            displayName = name,
-            email = email,
-            photoUrl = null,
-            provider = "password"
-        )
     }
 
     private suspend fun completeAuthentication(profile: UserProfile): Result<UserProfile> {
-        firestoreSync.syncUserProfile(profile)
         saveSession(profile)
         _authState.value = AuthState.Authenticated(profile)
+        authIoScope.launch {
+            try {
+                withTimeout(5_000L) { firestoreSync.syncUserProfile(profile) }
+            } catch (e: Exception) {
+                Log.w("AuthManager", "Profile cloud sync failed (${e.javaClass.simpleName}); sign-in remains active.")
+            }
+        }
         return Result.success(profile)
+    }
+
+    fun clearAuthError() {
+        if (_authState.value is AuthState.Error) _authState.value = AuthState.Idle
     }
 
     private fun saveSession(profile: UserProfile) {

@@ -285,7 +285,7 @@ fun DocumentUploadDialog(
         text = {
             Column(modifier = Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState())) {
                 Text(
-                    text = "Choose a report from Android Files. The selected file is uploaded to your private Firebase account before analysis.",
+                    text = "Choose a report from Android Files. It stays in this app's private storage on this device; Firebase AI Logic analyzes the selected contents.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
@@ -345,7 +345,7 @@ fun DocumentUploadDialog(
                         modifier = Modifier.fillMaxWidth(),
                         color = PrimaryTerracotta
                     )
-                    Text("Uploading ${(uploadProgress * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                    Text("Saving and analyzing ${(uploadProgress * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
                 }
 
                 if (visibleDraft != null) {
@@ -412,13 +412,13 @@ fun DocumentUploadDialog(
                 } else if (visibleDraft != null) {
                     Text(if (visibleDraft.analysis.biomarkers.isEmpty()) "Save Report to History" else "Confirm & Save Values", color = WarmSurface, fontWeight = FontWeight.Bold)
                 } else {
-                    Text("Upload & Analyze Report", color = WarmSurface, fontWeight = FontWeight.Bold)
+                    Text("Save & Analyze Report", color = WarmSurface, fontWeight = FontWeight.Bold)
                 }
             }
         },
         dismissButton = {
             TextButton(onClick = if (isUploading) onCancelUpload else onDismiss) {
-                Text(if (isUploading) "Cancel upload" else "Close", color = TextSecondary)
+                Text(if (isUploading) "Cancel analysis" else "Close", color = TextSecondary)
             }
         }
     )

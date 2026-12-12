@@ -156,10 +156,18 @@ class HealthIntelligenceEngine {
         userQuery: String,
         userBaselines: List<PersonalBaseline>,
         recentRecords: List<HealthRecord>,
-        conversationHistory: List<ChatMessage> = emptyList()
+        conversationHistory: List<ChatMessage> = emptyList(),
+        currentDailyStepTotal: Long? = null,
+        dailyStepSource: String = "device step counter"
     ): ChatMessage = withContext(Dispatchers.IO) {
         require(userQuery.isNotBlank() && userQuery.length <= 2_000) { "Enter a question under 2,000 characters." }
-        val context = buildRelevantHealthContext(userQuery, userBaselines, recentRecords)
+        val context = buildRelevantHealthContext(
+            userQuery,
+            userBaselines,
+            recentRecords,
+            currentDailyStepTotal,
+            dailyStepSource
+        )
         val conversation = conversationHistory.takeLast(10).joinToString("\n") { message ->
             val role = if (message.sender == MessageSender.USER) "User" else "Assistant"
             "$role: ${message.text.take(2_000)}"
@@ -253,7 +261,9 @@ ${extractedText?.let { "\nActual text extracted from the selected document:\n$it
     private fun buildRelevantHealthContext(
         query: String,
         baselines: List<PersonalBaseline>,
-        records: List<HealthRecord>
+        records: List<HealthRecord>,
+        currentDailyStepTotal: Long?,
+        dailyStepSource: String
     ): String {
         val q = query.lowercase(Locale.ROOT)
         val requestedTypes = buildSet {
@@ -297,11 +307,18 @@ ${extractedText?.let { "\nActual text extracted from the selected document:\n$it
             .take(20)
             .toList()
         val relevantBaselines = baselines.filter { it.metricType in requestedTypes && it.averageValue.isFinite() }
-        if (relevant.isEmpty() && relevantBaselines.isEmpty()) return "No authorized records for the requested metric and period are available."
+        val usesCurrentStepCount = HealthMetricType.STEPS in requestedTypes &&
+            currentDailyStepTotal != null && currentDailyStepTotal > 0L &&
+            "yesterday" !in q && "week" !in q && "weekly" !in q && "month" !in q && "monthly" !in q
+        if (relevant.isEmpty() && relevantBaselines.isEmpty() && !usesCurrentStepCount) {
+            return "No authorized records for the requested metric and period are available."
+        }
 
         val zone = ZoneId.systemDefault()
         val lines = mutableListOf<String>()
-        if (requestedTypes.contains(HealthMetricType.STEPS) && relevant.any { it.type == HealthMetricType.STEPS }) {
+        if (usesCurrentStepCount) {
+            lines += "Today's current step total from $dailyStepSource: $currentDailyStepTotal steps."
+        } else if (requestedTypes.contains(HealthMetricType.STEPS) && relevant.any { it.type == HealthMetricType.STEPS }) {
             val total = dailyStepTotalsByDate(relevant, zone).values.sum()
             val periodLabel = when {
                 "yesterday" in q -> "yesterday"
