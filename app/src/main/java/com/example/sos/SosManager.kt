@@ -254,7 +254,9 @@ class SosManager(
                     timestamp = freshLocation.time
                 )
                 _currentSession.value?.let { updatedSession ->
-                    firestoreSync.publishSosSession(updatedSession, currentUserId)
+                    // Cloud persistence can remain pending while offline. It must not hold
+                    // the user's SMS alert behind a Firestore acknowledgement.
+                    scope.launch { firestoreSync.publishSosSession(updatedSession, currentUserId) }
                 }
             }
             if (_activationState.value == SosActivationState.ACTIVE && _currentSession.value?.sessionId == sessionId) {
