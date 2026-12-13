@@ -24,7 +24,7 @@ View your app in AI Studio: https://ai.studio/apps/02c9eb44-5cb6-4ca0-a717-e4098
 HealthMind uses Firebase AI Logic with the Gemini Developer API. The Android app does not call Google AI Studio directly and does not need a Gemini API key in `.env`.
 
 1. In Firebase Console, open **AI Logic** and enable **Gemini Developer API** for the same Firebase project used by `app/google-services.json`. The `gemini-3.8-flash` model supports the Gemini Developer API free tier.
-2. Debug builds use Firebase App Check's debug provider. Run the app on the test phone, find the `DebugAppCheckProvider` token in Android Studio Logcat, then register that token under **App Check → Apps → Manage debug tokens** in Firebase Console. Do not share or commit this token.
+2. Debug builds use Firebase App Check's debug provider. In the debug APK, open **Profile → App Check debug token**, tap **Generate / refresh token**, then copy and register it under **App Check → Apps → Manage debug tokens** in Firebase Console. Do not share or commit this token. Android Studio Logcat can also show it.
 3. For a production build, use the Play Integrity provider and register the production app in Firebase App Check. Do not distribute a debug APK as a production app.
 
 Firebase AI Logic requests use the Firebase project configuration and App Check. Putting a Google AI Studio key in `.env` does not configure this Firebase SDK.

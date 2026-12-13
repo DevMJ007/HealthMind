@@ -3,6 +3,7 @@ package com.example.data.local
 import androidx.room.Entity
 import androidx.room.ColumnInfo
 import androidx.room.PrimaryKey
+import androidx.room.Index
 import androidx.room.TypeConverter
 import androidx.room.TypeConverters
 import com.example.domain.model.DataSource
@@ -61,4 +62,18 @@ data class HealthDocumentEntity(
     @ColumnInfo(defaultValue = "'[]'") val extractedJson: String = "[]",
     @ColumnInfo(defaultValue = "0") val fileSizeBytes: Long = 0L,
     @ColumnInfo(defaultValue = "'pending_review'") val reviewStatus: String = "pending_review"
+)
+
+@Entity(
+    tableName = "chat_messages",
+    indices = [Index(value = ["userId", "sessionId", "timestamp"])]
+)
+data class ChatMessageEntity(
+    @PrimaryKey val id: String,
+    val userId: String,
+    val sessionId: String,
+    val sender: String,
+    val text: String,
+    val timestamp: Long,
+    val syncStatus: String
 )

@@ -6,6 +6,7 @@ import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Build
 import android.util.Log
+import com.example.BuildConfig
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.*
@@ -351,6 +352,23 @@ class HealthConnectBridge(private val context: Context) {
                 readCalories(client, timeFilter, records)
             }
 
+            if (BuildConfig.DEBUG) {
+                val firstRecord = records.minByOrNull { it.timestamp }
+                val latestRecord = records.maxByOrNull { it.timestamp }
+                val sourceApps = records.asSequence()
+                    .mapNotNull { it.note?.substringAfter("source=", it.note)?.takeIf(String::isNotBlank) }
+                    .distinct()
+                    .take(12)
+                    .toList()
+                Log.d(
+                    TAG,
+                    "sync diagnostics availability=AVAILABLE permissions=${grantedCategories.map { it.name }} " +
+                        "queryTypes=${grantedCategories.map { it.name }} range=${startTime}..${endTime} " +
+                        "returned=${records.size} first=${firstRecord?.timestamp} latest=${latestRecord?.timestamp} " +
+                        "sourceApps=${sourceApps.ifEmpty { listOf("Health Connect aggregate; source app not exposed") }}"
+                )
+            }
+
             val successTime = System.currentTimeMillis()
             _lastSuccessfulSyncTimestamp.value = successTime
             _lastSyncTimestamp.value = successTime
@@ -388,11 +406,11 @@ class HealthConnectBridge(private val context: Context) {
                 lastAttemptTime = attemptTime
             )
         } catch (e: Exception) {
-            Log.e(TAG, "Sync failed: ${e.message}")
+            Log.e(TAG, "Health Connect sync failed (${e.javaClass.simpleName}): ${e.message}")
             _connectionState.value = HealthConnectConnectionState.CONNECTED
             HealthSyncResult(
                 outcome = HealthSyncOutcome.FAILED,
-                message = "Sync failed. Check your connection and try again.",
+                message = "Sync failed (${e.javaClass.simpleName}): ${e.message?.replace(Regex("[\\r\\n\\t]+"), " ")?.take(150)?.ifBlank { null } ?: "check Health Connect access and retry"}.",
                 lastAttemptTime = attemptTime,
                 lastSuccessfulSyncTime = _lastSuccessfulSyncTimestamp.value
             )
@@ -630,9 +648,9 @@ class HealthConnectBridge(private val context: Context) {
             .apply()
     }
 
-    fun recordSyncCompleted(recordCount: Int) {
+    fun recordSyncCompleted(successful: Boolean) {
         val now = System.currentTimeMillis()
-        if (recordCount > 0) {
+        if (successful) {
             _lastSuccessfulSyncTimestamp.value = now
             prefs.edit().putLong("last_successful_sync_time", now).apply()
         }

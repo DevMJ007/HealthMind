@@ -28,6 +28,8 @@ class HealthPeriodsTest {
         assertEquals("2026-12-07T00:00+05:30[Asia/Kolkata]", week.start.atZone(zone).toString())
         assertEquals("2026-12-01T00:00+05:30[Asia/Kolkata]", month.start.atZone(zone).toString())
         assertEquals(11L, month.elapsedDays)
+        assertEquals(7L, week.periodDays)
+        assertEquals(31L, month.periodDays)
         assertNotEquals(day.start, week.start)
         assertNotEquals(week.start, month.start)
     }
@@ -56,6 +58,21 @@ class HealthPeriodsTest {
         )
 
         assertEquals(3_200L, sumStepsInPeriod(records, day))
+    }
+
+    @Test
+    fun weeklyAndMonthlyTotalsUseDifferentLocalCalendarRanges() {
+        val week = HealthPeriods.current(HealthPeriod.WEEK, now, firstDayOfWeek = 1)
+        val month = HealthPeriods.current(HealthPeriod.MONTH, now, firstDayOfWeek = 1)
+        val records = listOf(
+            step("week-start", week.start.plusSeconds(60).toEpochMilli(), 1_000.0),
+            step("week-mid", week.start.plusSeconds(4 * 86_400L).toEpochMilli(), 2_000.0),
+            step("month-before-week", month.start.plusSeconds(86_400L).toEpochMilli(), 3_000.0),
+            step("future", week.endExclusive.plusSeconds(1).toEpochMilli(), 8_000.0)
+        )
+
+        assertEquals(3_000L, sumStepsInPeriod(records, week))
+        assertEquals(6_000L, sumStepsInPeriod(records, month))
     }
 
     @Test

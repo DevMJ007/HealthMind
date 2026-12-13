@@ -1,11 +1,14 @@
 package com.example.ai
 
+import android.os.SystemClock
+import android.util.Log
 import com.example.domain.model.*
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.content
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -36,8 +39,11 @@ data class ChatMessage(
     val sources: List<MedicalEvidence> = emptyList(),
     val isSafetyVerified: Boolean = true,
     val shapAttributions: List<Pair<String, Double>> = emptyList(),
-    val isError: Boolean = false
+    val isError: Boolean = false,
+    val syncStatus: ChatSyncStatus = ChatSyncStatus.SYNCED
 )
+
+enum class ChatSyncStatus { PENDING, SYNCED, FAILED }
 
 data class ExtractedBiomarker(
     val name: String,
@@ -158,7 +164,8 @@ class HealthIntelligenceEngine {
         recentRecords: List<HealthRecord>,
         conversationHistory: List<ChatMessage> = emptyList(),
         currentDailyStepTotal: Long? = null,
-        dailyStepSource: String = "device step counter"
+        dailyStepSource: String = "device step counter",
+        onPartialResponse: (String) -> Unit = {}
     ): ChatMessage = withContext(Dispatchers.IO) {
         require(userQuery.isNotBlank() && userQuery.length <= 2_000) { "Enter a question under 2,000 characters." }
         val context = buildRelevantHealthContext(
@@ -168,9 +175,9 @@ class HealthIntelligenceEngine {
             currentDailyStepTotal,
             dailyStepSource
         )
-        val conversation = conversationHistory.takeLast(10).joinToString("\n") { message ->
+        val conversation = conversationHistory.takeLast(6).joinToString("\n") { message ->
             val role = if (message.sender == MessageSender.USER) "User" else "Assistant"
-            "$role: ${message.text.take(2_000)}"
+            "$role: ${message.text.take(700)}"
         }
         val prompt = """
 You are HealthMind AI, a conversational wellness assistant. Answer the user's actual question naturally and concisely. A greeting should receive a short, friendly greeting.
@@ -186,9 +193,35 @@ $conversation
 User question:
 ${userQuery.trim()}
         """.trimIndent()
-        val response = withTimeout(60_000L) { model.generateContent(prompt) }
-        val text = response.text?.trim().orEmpty()
+        val streamedResponse = StringBuilder()
+        val requestStartedAt = SystemClock.elapsedRealtime()
+        var firstTokenMillis: Long? = null
+        try {
+            withTimeout(35_000L) {
+                model.generateContentStream(prompt).collect { chunk ->
+                    val textChunk = chunk.text.orEmpty()
+                    if (textChunk.isNotEmpty()) {
+                        if (firstTokenMillis == null) {
+                            firstTokenMillis = SystemClock.elapsedRealtime() - requestStartedAt
+                        }
+                        streamedResponse.append(textChunk)
+                        onPartialResponse(streamedResponse.toString())
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(
+                "HealthIntelligenceEngine",
+                "Gemini stream failed after ${SystemClock.elapsedRealtime() - requestStartedAt} ms (${e.javaClass.simpleName})."
+            )
+            throw e
+        }
+        val text = streamedResponse.toString().trim()
         if (text.isBlank()) throw IllegalStateException("The AI service returned an empty response.")
+        Log.d(
+            "HealthIntelligenceEngine",
+            "Gemini stream completed in ${SystemClock.elapsedRealtime() - requestStartedAt} ms; first token=${firstTokenMillis ?: -1} ms; chars=${text.length}."
+        )
         ChatMessage(
             sender = MessageSender.AI_ASSISTANT,
             text = text,

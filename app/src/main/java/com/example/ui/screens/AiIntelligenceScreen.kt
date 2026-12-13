@@ -1,5 +1,12 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.os.Bundle
 import androidx.compose.animation.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -24,10 +31,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import com.example.ai.ChatMessage
+import com.example.ai.ChatSyncStatus
 import com.example.ai.MessageSender
 import com.example.ui.HealthMindViewModel
 import com.example.ui.theme.*
@@ -43,11 +55,124 @@ fun AiIntelligenceScreen(
     val uiState by viewModel.uiState.collectAsState()
     var inputQuery by remember { mutableStateOf(initialPrompt ?: "") }
     var isHistoryMenuExpanded by remember { mutableStateOf(false) }
+    var isListening by remember { mutableStateOf(false) }
+    var voiceStatus by remember { mutableStateOf<String?>(null) }
+    var textBeforeVoice by remember { mutableStateOf("") }
+    val context = LocalContext.current
     val listState = rememberLazyListState()
+    val latestInputQuery = rememberUpdatedState(inputQuery)
+    val latestVoiceBase = rememberUpdatedState(textBeforeVoice)
+    val latestInputSetter = rememberUpdatedState<(String) -> Unit> { inputQuery = it }
+    val speechRecognizer = remember(context) {
+        if (SpeechRecognizer.isRecognitionAvailable(context)) {
+            runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
+        } else null
+    }
 
-    LaunchedEffect(uiState.chatMessages.size) {
+    DisposableEffect(speechRecognizer) {
+        speechRecognizer?.setRecognitionListener(object : RecognitionListener {
+            private fun applyTranscript(bundle: android.os.Bundle?) {
+                val phrase = bundle
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                    ?.trim()
+                    .orEmpty()
+                if (phrase.isNotBlank()) {
+                    val base = latestVoiceBase.value.trim()
+                    latestInputSetter.value(listOf(base, phrase).filter { it.isNotBlank() }.joinToString(" "))
+                }
+            }
+
+            override fun onReadyForSpeech(params: Bundle?) {
+                isListening = true
+                voiceStatus = "Listening… speak now"
+            }
+
+            override fun onBeginningOfSpeech() {
+                voiceStatus = "Listening…"
+            }
+
+            override fun onRmsChanged(rmsdB: Float) = Unit
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
+
+            override fun onEndOfSpeech() {
+                voiceStatus = "Finishing transcription…"
+            }
+
+            override fun onError(error: Int) {
+                isListening = false
+                voiceStatus = when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                        "I didn’t catch that. Tap the mic and try again."
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                        "Allow microphone access to use voice input."
+                    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                        "Voice recognition needs an internet connection."
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
+                        "Voice recognition is busy. Try again in a moment."
+                    else -> "Voice input stopped. Tap the mic to try again."
+                }
+            }
+
+            override fun onResults(results: Bundle?) {
+                applyTranscript(results)
+                isListening = false
+                voiceStatus = if (results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).isNullOrEmpty()) {
+                    "No speech was recognized. Tap the mic to try again."
+                } else {
+                    "Voice input added. Review it, then tap send."
+                }
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) = applyTranscript(partialResults)
+            override fun onEvent(eventType: Int, params: Bundle?) = Unit
+        })
+
+        onDispose {
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        }
+    }
+
+    val startVoiceRecognition: () -> Unit = {
+        val recognizer = speechRecognizer
+        if (recognizer == null) {
+            voiceStatus = "Voice recognition isn’t available on this device."
+        } else {
+            textBeforeVoice = latestInputQuery.value
+            val request = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            }
+            runCatching { recognizer.startListening(request) }
+                .onSuccess {
+                    isListening = true
+                    voiceStatus = "Listening… speak now"
+                }
+                .onFailure {
+                    isListening = false
+                    voiceStatus = "Couldn’t start voice input. Check microphone access and try again."
+                }
+        }
+    }
+    val microphonePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) startVoiceRecognition()
+        else voiceStatus = "Allow microphone access in Android settings to use voice input."
+    }
+
+    LaunchedEffect(uiState.chatMessages.size, uiState.chatMessages.lastOrNull()?.text?.length) {
         if (uiState.chatMessages.isNotEmpty()) {
-            listState.animateScrollToItem(uiState.chatMessages.size - 1)
+            listState.scrollToItem(uiState.chatMessages.size - 1)
+        }
+    }
+
+    LaunchedEffect(uiState.chatMessages.lastOrNull()?.id, uiState.chatMessages.lastOrNull()?.isError) {
+        if (uiState.chatMessages.lastOrNull()?.isError == true) {
+            inputQuery = uiState.chatMessages.lastOrNull { it.sender == MessageSender.USER }?.text.orEmpty()
         }
     }
 
@@ -62,12 +187,12 @@ fun AiIntelligenceScreen(
         modifier = modifier
             .fillMaxSize()
             .background(WarmBackground)
+            .imePadding()
     ) {
         // Top Header matching Screen 8
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .statusBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -106,7 +231,7 @@ fun AiIntelligenceScreen(
                 Icon(Icons.Default.Add, contentDescription = "New chat", tint = PrimaryTerracotta)
             }
             Box {
-                IconButton(onClick = { isHistoryMenuExpanded = true }) {
+                IconButton(onClick = { isHistoryMenuExpanded = true }, enabled = !uiState.isChatLoading) {
                     Icon(Icons.Default.History, contentDescription = "Chat history", tint = PrimaryTerracotta)
                 }
                 DropdownMenu(
@@ -178,7 +303,8 @@ fun AiIntelligenceScreen(
                 AiMessageBubble(
                     message = msg,
                     onQuickAction = { action -> viewModel.sendChatMessage(action) },
-                    onRetry = { viewModel.retryLastChatMessage() }
+                    onRetry = { viewModel.retryLastChatMessage() },
+                    onRetrySync = { viewModel.retryChatHistorySync(msg, uiState.activeChatSessionId) }
                 )
             }
 
@@ -197,10 +323,14 @@ fun AiIntelligenceScreen(
                         )
                         Spacer(modifier = Modifier.width(10.dp))
                         Text(
-                            text = "HealthMind AI is synthesizing your health guidance...",
+                            text = "Generating response…",
                             style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
+                            color = TextSecondary,
+                            modifier = Modifier.weight(1f)
                         )
+                        TextButton(onClick = { viewModel.cancelAiResponse() }) {
+                            Text("Stop", color = TextSecondary)
+                        }
                     }
                 }
             }
@@ -210,69 +340,109 @@ fun AiIntelligenceScreen(
         Surface(
             color = WarmSurface,
             border = BorderStroke(1.dp, WarmBorder),
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedTextField(
-                    value = inputQuery,
-                    onValueChange = { inputQuery = it },
-                    placeholder = { Text("Ask anything...", color = TextTertiary) },
-                    maxLines = 3,
-                    shape = RoundedCornerShape(24.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = PrimaryTerracotta,
-                        unfocusedBorderColor = WarmBorder,
-                        focusedContainerColor = WarmBackground,
-                        unfocusedContainerColor = WarmBackground
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("ai_chat_input_field")
-                )
-
-                Spacer(modifier = Modifier.width(8.dp))
-
-                // Mic button
-                IconButton(
-                    onClick = { /* Mic input */ },
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(WarmSurfaceVariant)
-                ) {
-                    Icon(Icons.Default.Mic, contentDescription = "Voice", tint = TextSecondary, modifier = Modifier.size(20.dp))
+            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                if (voiceStatus != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (isListening) Icons.Default.Mic else Icons.Default.Info,
+                            contentDescription = null,
+                            tint = if (isListening) PrimaryTerracotta else TextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = voiceStatus.orEmpty(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { voiceStatus = null }, contentPadding = PaddingValues(0.dp)) {
+                            Text("Dismiss", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                        }
+                    }
                 }
 
-                Spacer(modifier = Modifier.width(6.dp))
-
-                // Send button
-                IconButton(
-                    onClick = {
-                        val q = inputQuery.trim()
-                        if (q.isNotEmpty()) {
-                            viewModel.sendChatMessage(q)
-                            inputQuery = ""
-                        }
-                    },
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(PrimaryTerracotta)
-                        .testTag("ai_chat_send_button")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Send,
-                        contentDescription = "Send",
-                        tint = WarmSurface,
-                        modifier = Modifier.size(20.dp)
+                    OutlinedTextField(
+                        value = inputQuery,
+                        onValueChange = { inputQuery = it },
+                        placeholder = { Text("Ask anything...", color = TextTertiary) },
+                        maxLines = 3,
+                        shape = RoundedCornerShape(24.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = PrimaryTerracotta,
+                            unfocusedBorderColor = WarmBorder,
+                            focusedContainerColor = WarmBackground,
+                            unfocusedContainerColor = WarmBackground
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("ai_chat_input_field")
                     )
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    IconButton(
+                        onClick = {
+                            if (isListening) {
+                                speechRecognizer?.stopListening()
+                                voiceStatus = "Finishing transcription…"
+                            } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                startVoiceRecognition()
+                            } else {
+                                microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        },
+                        enabled = !uiState.isChatLoading,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(if (isListening) PrimaryTerracotta.copy(alpha = 0.15f) else WarmSurfaceVariant)
+                            .testTag("ai_chat_mic_button")
+                    ) {
+                        Icon(
+                            imageVector = if (isListening) Icons.Default.MicOff else Icons.Default.Mic,
+                            contentDescription = if (isListening) "Stop voice input" else "Start voice input",
+                            tint = if (isListening) PrimaryTerracotta else TextSecondary,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(6.dp))
+
+                    IconButton(
+                        onClick = {
+                            val q = inputQuery.trim()
+                            if (q.isNotEmpty()) {
+                                viewModel.sendChatMessage(q)
+                                inputQuery = ""
+                                voiceStatus = null
+                            }
+                        },
+                        enabled = !uiState.isChatLoading,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(PrimaryTerracotta)
+                            .testTag("ai_chat_send_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Send,
+                            contentDescription = "Send",
+                            tint = WarmSurface,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             }
         }
@@ -283,7 +453,8 @@ fun AiIntelligenceScreen(
 private fun AiMessageBubble(
     message: ChatMessage,
     onQuickAction: (String) -> Unit,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    onRetrySync: () -> Unit
 ) {
     val isUser = message.sender == MessageSender.USER
 
@@ -331,6 +502,26 @@ private fun AiMessageBubble(
                         TextButton(onClick = onRetry, contentPadding = PaddingValues(horizontal = 0.dp)) {
                             Text("Retry", color = PrimaryTerracotta, fontWeight = FontWeight.Bold)
                         }
+                    }
+
+                    when (message.syncStatus) {
+                        ChatSyncStatus.PENDING -> Text(
+                            "Waiting to sync chat history",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextTertiary
+                        )
+                        ChatSyncStatus.FAILED -> Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "Not synced",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = HealthWarning
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            TextButton(onClick = onRetrySync, contentPadding = PaddingValues(0.dp)) {
+                                Text("Retry sync", color = PrimaryTerracotta, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        ChatSyncStatus.SYNCED -> Unit
                     }
 
                     // If anxious or breathing suggestions are made, offer action pills matching Screen 8

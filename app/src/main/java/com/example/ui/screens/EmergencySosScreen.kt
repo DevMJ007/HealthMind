@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.core.*
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,10 +18,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -40,6 +36,7 @@ import java.util.Locale
 fun EmergencySosScreen(
     viewModel: HealthMindViewModel,
     onBack: () -> Unit,
+    onRequestSmsPermission: (() -> Unit) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -47,6 +44,7 @@ fun EmergencySosScreen(
     val currentSession by viewModel.sosManager.currentSession.collectAsState()
     val locationHistory by viewModel.sosManager.locationHistory.collectAsState()
     val locationStatus by viewModel.sosManager.locationStatusMessage.collectAsState()
+    val alertDeliveryStatus by viewModel.sosManager.alertDeliveryStatus.collectAsState()
 
     var elapsedSeconds by remember { mutableStateOf(0) }
 
@@ -71,7 +69,6 @@ fun EmergencySosScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .statusBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -90,6 +87,7 @@ fun EmergencySosScreen(
             ActiveSosView(
                 elapsedSeconds = elapsedSeconds,
                 contactCount = currentSession?.contactsNotified?.size ?: uiState.contacts.size,
+                alertDeliveryStatus = alertDeliveryStatus,
                 latitude = currentSession?.currentLatitude,
                 longitude = currentSession?.currentLongitude,
                 accuracyMeters = locationHistory.lastOrNull()?.accuracy,
@@ -105,7 +103,8 @@ fun EmergencySosScreen(
                 accuracyMeters = locationHistory.lastOrNull()?.accuracy,
                 onSendSos = { selectedContacts ->
                     val userName = (viewModel.authManager.authState.value as? AuthState.Authenticated)?.user?.displayName ?: "User"
-                    viewModel.sosManager.activateSos(selectedContacts, userName)
+                    val activate = { viewModel.sosManager.activateSos(selectedContacts, userName) }
+                    if (selectedContacts.isEmpty()) activate() else onRequestSmsPermission(activate)
                 }
             )
         }
@@ -125,107 +124,106 @@ private fun SosReadyView(
         mutableStateOf(contacts.map { it.id }.toSet())
     }
     val hasFix = latitude != null && longitude != null
+    val selectedCount = selectedContactIds.intersect(contacts.map { it.id }.toSet()).size
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
+            .padding(horizontal = 18.dp, vertical = 10.dp)
     ) {
-        // GPS status area (real location status, never a fake map)
-        Box(
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF4F1)),
+            shape = RoundedCornerShape(22.dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, HealthDanger.copy(alpha = 0.12f)),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(230.dp)
-                .clip(RoundedCornerShape(24.dp))
-                .background(Color(0xFFFDE8E5)),
-            contentAlignment = Alignment.Center
+                .padding(bottom = 18.dp)
         ) {
-            if (hasFix) {
-                // Concentric radar rings around real acquired position
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val center = Offset(size.width / 2, size.height / 2)
-                    drawCircle(color = HealthDanger.copy(alpha = 0.08f), radius = 100.dp.toPx(), center = center)
-                    drawCircle(color = HealthDanger.copy(alpha = 0.15f), radius = 65.dp.toPx(), center = center)
-                    drawCircle(color = HealthDanger.copy(alpha = 0.25f), radius = 35.dp.toPx(), center = center)
-                }
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(18.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Box(
                     modifier = Modifier
-                        .size(46.dp)
-                        .clip(CircleShape)
-                        .background(HealthDanger),
+                        .size(54.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(HealthDanger.copy(alpha = 0.12f)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.LocationOn,
+                        imageVector = if (hasFix) Icons.Default.LocationOn else Icons.Default.LocationSearching,
                         contentDescription = null,
-                        tint = Color.White,
+                        tint = HealthDanger,
                         modifier = Modifier.size(28.dp)
                     )
                 }
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 14.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
+                Spacer(modifier = Modifier.width(14.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = if (hasFix) "Location ready" else "Finding your location",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = TextPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = if (hasFix) HealthSuccess.copy(alpha = 0.14f) else HealthWarning.copy(alpha = 0.16f)
+                        ) {
+                            Text(
+                                text = if (hasFix) "GPS READY" else "SEARCHING",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = if (hasFix) HealthSuccess else HealthWarning,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
                     Text(
-                        text = String.format(Locale.US, "%.5f, %.5f", latitude, longitude),
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                        color = TextPrimary
-                    )
-                    Text(
-                        text = accuracyMeters?.let { "GPS accuracy ±${it.toInt()} m" } ?: "GPS fix acquired",
-                        style = MaterialTheme.typography.labelSmall,
+                        text = if (hasFix) {
+                            String.format(Locale.US, "%.5f, %.5f", latitude, longitude)
+                        } else {
+                            locationStatus ?: "Waiting for a GPS fix. You can still prepare an SOS message."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
-                }
-            } else {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(24.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.LocationOff,
-                        contentDescription = null,
-                        tint = HealthDanger,
-                        modifier = Modifier.size(40.dp)
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = locationStatus ?: "Acquiring GPS location…",
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = TextPrimary,
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Your live location will be attached to the SOS once a GPS fix is available.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary,
-                        textAlign = TextAlign.Center
-                    )
+                    if (hasFix) {
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = accuracyMeters?.let { "Accuracy ±${it.toInt()} m · included in your map link" }
+                                ?: "GPS fix acquired · included in your map link",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+                    }
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(20.dp))
-
-        Text(
-            text = "Your live location will be shared with:",
-            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-            color = TextPrimary,
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        Spacer(modifier = Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Who should receive it?", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = TextPrimary)
+                Text("Choose contacts for your SOS message", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            }
+            Surface(shape = RoundedCornerShape(50), color = WarmSurfaceVariant) {
+                Text(
+                    "$selectedCount selected",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = TextSecondary,
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                )
+            }
+        }
 
         if (contacts.isEmpty()) {
             Card(
                 colors = CardDefaults.cardColors(containerColor = WarmSurface),
-                shape = RoundedCornerShape(16.dp),
-                border = CardDefaults.outlinedCardBorder().copy(brush = Brush.linearGradient(listOf(WarmBorder, WarmBorder))),
-                modifier = Modifier.fillMaxWidth()
+                shape = RoundedCornerShape(18.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, WarmBorder),
+                modifier = Modifier.fillMaxWidth().weight(1f)
             ) {
                 Column(
                     modifier = Modifier
@@ -233,14 +231,16 @@ private fun SosReadyView(
                         .padding(20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
+                    Icon(Icons.Default.ContactEmergency, contentDescription = null, tint = HealthDanger, modifier = Modifier.size(28.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = "No emergency contacts added yet.",
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        text = "No emergency contacts saved",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                         color = TextPrimary
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Add contacts in your Profile so the SOS alert can reach someone. You can still send an SOS without contacts — it will share your live location link.",
+                        text = "You can still continue and choose an app to share your alert and location link.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary,
                         textAlign = TextAlign.Center
@@ -252,14 +252,12 @@ private fun SosReadyView(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                contentPadding = PaddingValues(bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically)
             ) {
                 items(contacts) { contact ->
                     val isChecked = selectedContactIds.contains(contact.id)
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = WarmSurface),
-                        shape = RoundedCornerShape(16.dp),
-                        border = CardDefaults.outlinedCardBorder().copy(brush = Brush.linearGradient(listOf(WarmBorder, WarmBorder))),
+                    Surface(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
@@ -268,12 +266,18 @@ private fun SosReadyView(
                                 } else {
                                     selectedContactIds + contact.id
                                 }
-                            }
+                            },
+                        shape = RoundedCornerShape(18.dp),
+                        color = if (isChecked) HealthDanger.copy(alpha = 0.06f) else WarmSurface,
+                        border = androidx.compose.foundation.BorderStroke(
+                            1.dp,
+                            if (isChecked) HealthDanger.copy(alpha = 0.45f) else WarmBorder
+                        )
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(14.dp),
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(
@@ -293,7 +297,7 @@ private fun SosReadyView(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = contact.name,
-                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
                                     color = TextPrimary
                                 )
                                 Text(
@@ -307,15 +311,48 @@ private fun SosReadyView(
                                 onCheckedChange = { checked ->
                                     selectedContactIds = if (checked) selectedContactIds + contact.id else selectedContactIds - contact.id
                                 },
-                                colors = CheckboxDefaults.colors(checkedColor = HealthDanger)
+                                colors = CheckboxDefaults.colors(checkedColor = HealthDanger),
+                                modifier = Modifier.size(40.dp)
                             )
+                        }
+                    }
+                }
+                item {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        color = WarmSurface,
+                        border = androidx.compose.foundation.BorderStroke(1.dp, WarmBorder)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.LocationOn, contentDescription = null, tint = HealthDanger, modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Text("Message preview", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold), color = TextPrimary)
+                                Text("Your alert and map link will be filled in. Review and send from Messages.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                            }
                         }
                     }
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Default.Info, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                "With SMS permission, the alert is sent to selected contacts. Otherwise Messages opens so you can send it.",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary
+            )
+        }
 
         Button(
             onClick = {
@@ -323,17 +360,17 @@ private fun SosReadyView(
                 onSendSos(selected)
             },
             colors = ButtonDefaults.buttonColors(containerColor = HealthDanger),
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(18.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(56.dp)
+                .height(58.dp)
                 .testTag("send_sos_action_btn")
         ) {
             Icon(Icons.Default.Sos, contentDescription = null, tint = Color.White, modifier = Modifier.size(24.dp))
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-                text = "Send SOS  •  Share Live Location",
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                text = "Start SOS & send alert",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                 color = Color.White
             )
         }
@@ -344,6 +381,7 @@ private fun SosReadyView(
 private fun ActiveSosView(
     elapsedSeconds: Int,
     contactCount: Int,
+    alertDeliveryStatus: String?,
     latitude: Double?,
     longitude: Double?,
     accuracyMeters: Float?,
@@ -426,8 +464,8 @@ private fun ActiveSosView(
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = if (contactCount > 0)
-                    "Emergency SMS prepared for $contactCount contact(s) — open the messaging app and send to notify them"
+                text = alertDeliveryStatus ?: if (contactCount > 0)
+                    "SOS alert started for $contactCount saved contact(s)"
                 else
                     "No contacts selected — add emergency contacts in Profile",
                 style = MaterialTheme.typography.bodyMedium,

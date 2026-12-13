@@ -42,7 +42,6 @@ import com.example.ui.theme.*
 import java.text.SimpleDateFormat
 import java.util.*
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ManualDataEntryDialog(
     isOpen: Boolean,
@@ -57,153 +56,201 @@ fun ManualDataEntryDialog(
     var noteText by remember { mutableStateOf("") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    AlertDialog(
+    val quickMetrics = listOf(
+        HealthMetricType.BLOOD_PRESSURE,
+        HealthMetricType.BLOOD_GLUCOSE,
+        HealthMetricType.HEART_RATE,
+        HealthMetricType.WEIGHT
+    )
+
+    Dialog(
         onDismissRequest = onDismiss,
-        title = {
-            Text(
-                text = "Manual Health Entry",
-                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                color = TextPrimary
-            )
-        },
-        text = {
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .widthIn(max = 460.dp)
+                .heightIn(max = 680.dp),
+            shape = RoundedCornerShape(28.dp),
+            color = WarmSurface,
+            border = androidx.compose.foundation.BorderStroke(1.dp, WarmBorder),
+            shadowElevation = 12.dp
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 4.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(22.dp)
             ) {
-                Text(
-                    text = "Select Biometric Category",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = TextSecondary
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-
-                // Metric Selector Dropdown / Chips
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    val quickMetrics = listOf(
-                        HealthMetricType.BLOOD_PRESSURE,
-                        HealthMetricType.BLOOD_GLUCOSE,
-                        HealthMetricType.HEART_RATE,
-                        HealthMetricType.WEIGHT
-                    )
-                    quickMetrics.forEach { type ->
-                        FilterChip(
-                            selected = selectedType == type,
-                            onClick = {
-                                selectedType = type
-                                primaryValueText = ""
-                                secondaryValueText = ""
-                            },
-                            label = { Text(type.displayName.split(" ").first()) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = PrimaryTerracotta,
-                                selectedLabelColor = WarmSurface
-                            )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(46.dp)
+                            .clip(RoundedCornerShape(15.dp))
+                            .background(PrimaryLight.copy(alpha = 0.35f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, tint = PrimaryTerracotta)
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Log health data",
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                            color = TextPrimary
                         )
+                        Text("Add a measurement to your timeline", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Close", tint = TextSecondary)
                     }
                 }
 
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(22.dp))
+                Text(
+                    text = "Choose a measurement",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = TextPrimary
+                )
+                Spacer(modifier = Modifier.height(10.dp))
 
-                if (selectedType == HealthMetricType.BLOOD_PRESSURE) {
+                quickMetrics.chunked(2).forEach { rowMetrics ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        rowMetrics.forEach { type ->
+                            val selected = selectedType == type
+                            Surface(
+                                onClick = {
+                                    selectedType = type
+                                    primaryValueText = ""
+                                    secondaryValueText = ""
+                                    errorMessage = null
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 58.dp),
+                                shape = RoundedCornerShape(16.dp),
+                                color = if (selected) PrimaryLight.copy(alpha = 0.45f) else WarmBackground,
+                                border = androidx.compose.foundation.BorderStroke(
+                                    1.dp,
+                                    if (selected) PrimaryTerracotta.copy(alpha = 0.65f) else WarmBorder
+                                )
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = type.displayName,
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (selected) PrimaryTerracotta else TextPrimary,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (selected) {
+                                        Icon(
+                                            Icons.Default.CheckCircle,
+                                            contentDescription = "Selected",
+                                            tint = PrimaryTerracotta,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+                if (selectedType == HealthMetricType.BLOOD_PRESSURE) {
+                    Text("Blood pressure", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold), color = TextPrimary)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedTextField(
                             value = primaryValueText,
-                            onValueChange = { primaryValueText = it },
+                            onValueChange = { primaryValueText = it; errorMessage = null },
                             label = { Text("Systolic") },
                             placeholder = { Text("120") },
                             suffix = { Text("mmHg") },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("input_systolic")
+                            singleLine = true,
+                            modifier = Modifier.weight(1f).testTag("input_systolic")
                         )
                         OutlinedTextField(
                             value = secondaryValueText,
-                            onValueChange = { secondaryValueText = it },
+                            onValueChange = { secondaryValueText = it; errorMessage = null },
                             label = { Text("Diastolic") },
                             placeholder = { Text("80") },
                             suffix = { Text("mmHg") },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("input_diastolic")
+                            singleLine = true,
+                            modifier = Modifier.weight(1f).testTag("input_diastolic")
                         )
                     }
                 } else {
                     OutlinedTextField(
                         value = primaryValueText,
-                        onValueChange = { primaryValueText = it },
-                        label = { Text("${selectedType.displayName} Value") },
+                        onValueChange = { primaryValueText = it; errorMessage = null },
+                        label = { Text(selectedType.displayName) },
                         placeholder = { Text(selectedType.standardBaseline.toString()) },
                         suffix = { Text(selectedType.unit) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("input_metric_value")
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("input_metric_value")
                     )
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
-
+                Spacer(modifier = Modifier.height(12.dp))
                 OutlinedTextField(
                     value = noteText,
                     onValueChange = { noteText = it },
-                    label = { Text("Clinical Note / Symptoms (Optional)") },
-                    placeholder = { Text("e.g. Fasting, post-workout, mild headache") },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("input_metric_note")
+                    label = { Text("Note (optional)") },
+                    placeholder = { Text("Fasting, after exercise, symptoms…") },
+                    minLines = 2,
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth().testTag("input_metric_note")
                 )
 
                 if (errorMessage != null) {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = errorMessage ?: "",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = HealthDanger
-                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(errorMessage.orEmpty(), style = MaterialTheme.typography.bodySmall, color = HealthDanger)
                 }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val pVal = primaryValueText.toDoubleOrNull()
-                    if (pVal == null) {
-                        errorMessage = "Please enter a valid numeric value"
-                        return@Button
-                    }
-                    val sVal = if (selectedType == HealthMetricType.BLOOD_PRESSURE) {
-                        val s = secondaryValueText.toDoubleOrNull()
-                        if (s == null) {
-                            errorMessage = "Please enter both systolic and diastolic numbers"
+
+                Spacer(modifier = Modifier.height(18.dp))
+                Button(
+                    onClick = {
+                        val primary = primaryValueText.toDoubleOrNull()
+                        if (primary == null) {
+                            errorMessage = "Enter a valid measurement."
                             return@Button
                         }
-                        s
-                    } else null
-
-                    onSave(selectedType, pVal, sVal, noteText.ifBlank { null })
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = PrimaryTerracotta),
-                modifier = Modifier.testTag("save_manual_entry_button")
-            ) {
-                Text("Save to Timeline", color = WarmSurface)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel", color = TextSecondary)
+                        val secondary = if (selectedType == HealthMetricType.BLOOD_PRESSURE) {
+                            secondaryValueText.toDoubleOrNull() ?: run {
+                                errorMessage = "Enter both blood pressure numbers."
+                                return@Button
+                            }
+                        } else null
+                        onSave(selectedType, primary, secondary, noteText.ifBlank { null })
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryTerracotta),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth().height(54.dp).testTag("save_manual_entry_button")
+                ) {
+                    Icon(Icons.Default.Check, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Save measurement", color = WarmSurface, fontWeight = FontWeight.Bold)
+                }
+                TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                    Text("Cancel", color = TextSecondary)
+                }
             }
         }
-    )
+    }
 }
 
 @Composable
@@ -409,6 +456,8 @@ fun DocumentUploadDialog(
             ) {
                 if (isUploading || isSavingReview) {
                     CircularProgressIndicator(color = WarmSurface, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(if (isUploading) "Analyzing…" else "Saving values…", color = WarmSurface, fontWeight = FontWeight.Bold)
                 } else if (visibleDraft != null) {
                     Text(if (visibleDraft.analysis.biomarkers.isEmpty()) "Save Report to History" else "Confirm & Save Values", color = WarmSurface, fontWeight = FontWeight.Bold)
                 } else {
@@ -632,12 +681,27 @@ fun SosCountdownOverlay(
 @Composable
 fun ActiveSosLiveMapScreen(
     session: SosSession,
-    onStopSosRequest: () -> Unit
+    alertDeliveryStatus: String?,
+    onStopSosRequest: () -> Unit,
+    onRetryAlert: () -> Unit
 ) {
+    val hasLocation = session.currentLatitude.isFinite() && session.currentLongitude.isFinite() &&
+        (session.currentLatitude != 0.0 || session.currentLongitude != 0.0)
+    val mapsLink = if (hasLocation) {
+        "https://maps.google.com/?q=${String.format(Locale.US, "%.5f,%.5f", session.currentLatitude, session.currentLongitude)}"
+    } else ""
+    val deliveryNeedsAction = alertDeliveryStatus?.let { status ->
+        status.contains("failed", ignoreCase = true) ||
+            status.contains("could not", ignoreCase = true) ||
+            status.contains("did not confirm", ignoreCase = true) ||
+            status.contains("not sent yet", ignoreCase = true) ||
+            status.contains("invalid", ignoreCase = true)
+    } == true
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(WarmBackground)
+            .verticalScroll(rememberScrollState())
             .padding(16.dp)
     ) {
         // Emergency Banner
@@ -665,7 +729,7 @@ fun ActiveSosLiveMapScreen(
                         color = HealthDanger
                     )
                     Text(
-                        text = "Real-time GPS sharing session is active",
+                        text = alertDeliveryStatus ?: "Live GPS tracking is active",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
@@ -754,7 +818,7 @@ fun ActiveSosLiveMapScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        // Public Web Tracking URL info
+        // Location URL shared in the SMS; a separate hosted live-tracking site is optional.
         Card(
             colors = CardDefaults.cardColors(containerColor = WarmSurface),
             shape = RoundedCornerShape(16.dp),
@@ -762,26 +826,41 @@ fun ActiveSosLiveMapScreen(
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Text(
-                    text = if (session.trackingToken.isNotBlank()) "Tracking link (configured domain)" else "Live tracking links are not configured yet.",
+                    text = if (session.trackingToken.isNotBlank()) "Live tracking link" else "Location link for your SOS message",
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = TextPrimary
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = if (session.trackingToken.isNotBlank()) session.trackingToken else "The emergency SMS includes your raw GPS coordinates instead.",
+                    text = when {
+                        session.trackingToken.isNotBlank() -> session.trackingToken
+                        mapsLink.isNotBlank() -> mapsLink
+                        else -> "Waiting for a GPS fix. The SOS message will say when location is unavailable."
+                    },
                     style = MaterialTheme.typography.bodySmall,
-                    color = PrimaryLight
+                    color = if (mapsLink.isNotBlank() || session.trackingToken.isNotBlank()) PrimaryTerracotta else TextSecondary
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "Emergency SMS prepared for: ${session.contactsNotified.joinToString(", ").ifEmpty { "no contacts selected" }}",
+                    text = alertDeliveryStatus
+                        ?: "Selected contacts: ${session.contactsNotified.joinToString(", ").ifEmpty { "none — use Share to choose an app" }}",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextSecondary
                 )
+                if (deliveryNeedsAction) {
+                    TextButton(
+                        onClick = onRetryAlert,
+                        contentPadding = PaddingValues(horizontal = 0.dp)
+                    ) {
+                        Icon(Icons.Default.Sms, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Open Messages to retry", color = PrimaryTerracotta)
+                    }
+                }
             }
         }
 
-        Spacer(modifier = Modifier.weight(1f))
+        Spacer(modifier = Modifier.height(12.dp))
 
         // Emergency Notice
         Text(

@@ -40,6 +40,7 @@ fun HomeScreen(
     onNavigateToAiChat: (String) -> Unit,
     onNavigateToInsights: () -> Unit,
     onConnectHealthData: () -> Unit,
+    onSosRequested: ((List<EmergencyContact>, String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -50,12 +51,19 @@ fun HomeScreen(
     val stepDataSource by viewModel.stepDataSource.collectAsState()
     val stepLastUpdate by viewModel.stepLastUpdateTime.collectAsState()
     val goals by viewModel.goals.collectAsState()
+    val autoSyncEnabled by viewModel.autoSync.collectAsState()
+
+    LaunchedEffect(viewModel, autoSyncEnabled) {
+        if (autoSyncEnabled) viewModel.syncHealthConnectNow(showNotifications = false)
+    }
 
     val currentUserName = (authState as? AuthState.Authenticated)?.user?.displayName ?: "there"
     val isConnected = healthConnectState == HealthConnectConnectionState.CONNECTED
 
     // Get real latest user-recorded biometrics (strictly null if no data)
-    val latestSteps = uiState.records.filter { it.type == HealthMetricType.STEPS }.maxByOrNull { it.timestamp }
+    val latestSteps = uiState.records
+        .filter { it.type == HealthMetricType.STEPS && it.source != DataSource.DOCUMENT_EXTRACTION }
+        .maxByOrNull { it.timestamp }
     val latestSleep = uiState.records.filter { it.type == HealthMetricType.SLEEP }.maxByOrNull { it.timestamp }
     val latestHeartRate = uiState.records.filter { it.type == HealthMetricType.HEART_RATE }.maxByOrNull { it.timestamp }
     val latestWeight = uiState.records.filter { it.type == HealthMetricType.WEIGHT }.maxByOrNull { it.timestamp }
@@ -68,6 +76,7 @@ fun HomeScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
+                .fillMaxWidth()
                 .padding(horizontal = 16.dp),
             contentPadding = PaddingValues(top = 16.dp, bottom = 100.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -173,203 +182,6 @@ fun HomeScreen(
                                 Text("Connect", color = WarmSurface, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                             }
                         }
-                    }
-                }
-            }
-
-            // Quick Upload Medical Report Card
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = WarmSurface),
-                    shape = RoundedCornerShape(22.dp),
-                    border = CardDefaults.outlinedCardBorder(),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = { viewModel.setDocumentUploadOpen(true) })
-                        .testTag("home_upload_report_card")
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(18.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(CircleShape)
-                                    .background(PrimaryTerracotta.copy(alpha = 0.15f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.UploadFile,
-                                    contentDescription = null,
-                                    tint = PrimaryTerracotta
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(14.dp))
-                            Column {
-                                Text(
-                                    text = "Upload Medical Report",
-                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                    color = TextPrimary
-                                )
-                                Text(
-                                    text = "PDF, JPG, PNG, DOC — AI Biomarker Extraction",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = TextSecondary
-                                )
-                            }
-                        }
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-                            contentDescription = null,
-                            tint = PrimaryTerracotta
-                        )
-                    }
-                }
-            }
-
-            if (isConnected) {
-                // Hero Banner
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = SecondaryPeach),
-                        shape = RoundedCornerShape(22.dp),
-                        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(96.dp)
-                            .testTag("hero_banner")
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 20.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column {
-                                Text(
-                                    text = "A healthier you",
-                                    style = MaterialTheme.typography.titleMedium.copy(
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 17.sp
-                                    ),
-                                    color = TextPrimary
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = "brighter tomorrows",
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontWeight = FontWeight.Medium,
-                                        fontSize = 14.sp
-                                    ),
-                                    color = PrimaryTerracotta
-                                )
-                            }
-
-                            Box(
-                                modifier = Modifier
-                                    .size(46.dp)
-                                    .clip(CircleShape)
-                                    .background(WarmSurface.copy(alpha = 0.7f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Spa,
-                                    contentDescription = null,
-                                    tint = CategoryGreen,
-                                    modifier = Modifier.size(26.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Category Icon Grid (Activity, Sleep, Heart, Nutrition, Mental Health, Cycle, Hydration, More)
-            item {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        CategoryIconItem(
-                            title = "Activity",
-                            icon = Icons.AutoMirrored.Filled.DirectionsWalk,
-                            iconTint = CategoryOrange,
-                            iconBg = CategoryOrangeBg,
-                            onClick = { onNavigateToCategory("Activity") },
-                            modifier = Modifier.weight(1f)
-                        )
-                        CategoryIconItem(
-                            title = "Sleep",
-                            icon = Icons.Default.Bedtime,
-                            iconTint = CategoryPurple,
-                            iconBg = CategoryPurpleBg,
-                            onClick = { onNavigateToCategory("Sleep") },
-                            modifier = Modifier.weight(1f)
-                        )
-                        CategoryIconItem(
-                            title = "Heart",
-                            icon = Icons.Default.Favorite,
-                            iconTint = CategoryRed,
-                            iconBg = CategoryRedBg,
-                            onClick = { onNavigateToCategory("Heart") },
-                            modifier = Modifier.weight(1f)
-                        )
-                        CategoryIconItem(
-                            title = "Nutrition",
-                            icon = Icons.Default.Restaurant,
-                            iconTint = CategoryGreen,
-                            iconBg = CategoryGreenBg,
-                            onClick = { onNavigateToCategory("Nutrition") },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        CategoryIconItem(
-                            title = "Mental Health",
-                            icon = Icons.Default.Psychology,
-                            iconTint = CategoryTeal,
-                            iconBg = CategoryTealBg,
-                            onClick = { onNavigateToCategory("MentalHealth") },
-                            modifier = Modifier.weight(1f)
-                        )
-                        CategoryIconItem(
-                            title = "Cycle",
-                            icon = Icons.Default.LocalFlorist,
-                            iconTint = CategoryPink,
-                            iconBg = CategoryPinkBg,
-                            onClick = { onNavigateToCategory("Cycle") },
-                            modifier = Modifier.weight(1f)
-                        )
-                        CategoryIconItem(
-                            title = "Hydration",
-                            icon = Icons.Default.WaterDrop,
-                            iconTint = CategoryBlue,
-                            iconBg = CategoryBlueBg,
-                            onClick = { onNavigateToCategory("Hydration") },
-                            modifier = Modifier.weight(1f)
-                        )
-                        CategoryIconItem(
-                            title = "More",
-                            icon = Icons.Default.MoreHoriz,
-                            iconTint = CategoryGrey,
-                            iconBg = CategoryGreyBg,
-                            onClick = { onNavigateToCategory("More") },
-                            modifier = Modifier.weight(1f)
-                        )
                     }
                 }
             }
@@ -519,6 +331,80 @@ fun HomeScreen(
                 }
             }
 
+            // Report upload follows today's metrics so the dashboard data stays visible near the top.
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = WarmSurface),
+                    shape = RoundedCornerShape(22.dp),
+                    border = CardDefaults.outlinedCardBorder(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = { viewModel.setDocumentUploadOpen(true) })
+                        .testTag("home_upload_report_card")
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(18.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier.size(44.dp).clip(CircleShape)
+                                    .background(PrimaryTerracotta.copy(alpha = 0.15f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Default.UploadFile, contentDescription = null, tint = PrimaryTerracotta)
+                            }
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column {
+                                Text("Upload Medical Report", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = TextPrimary)
+                                Text("PDF, JPG, PNG, DOC — AI Biomarker Extraction", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                            }
+                        }
+                        Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, tint = PrimaryTerracotta)
+                    }
+                }
+            }
+
+            if (isConnected) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = SecondaryPeach),
+                        shape = RoundedCornerShape(22.dp),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+                        modifier = Modifier.fillMaxWidth().height(84.dp).testTag("hero_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text("A healthier you", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold, fontSize = 17.sp), color = TextPrimary)
+                                Text("brighter tomorrows", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium, fontSize = 14.sp), color = PrimaryTerracotta)
+                            }
+                            Box(
+                                modifier = Modifier.size(46.dp).clip(CircleShape).background(WarmSurface.copy(alpha = 0.7f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Default.Spa, contentDescription = null, tint = CategoryGreen, modifier = Modifier.size(26.dp))
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Explore health areas",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = TextPrimary
+                    )
+                    CategoryShortcutsGrid(onNavigateToCategory = onNavigateToCategory)
+                }
+            }
+
             // Sync Status Card
             item {
                 Card(
@@ -539,14 +425,34 @@ fun HomeScreen(
                                 modifier = Modifier
                                     .size(8.dp)
                                     .clip(CircleShape)
-                                    .background(if (isConnected) HealthSuccess else HealthWarning)
+                                    .background(
+                                        when (uiState.syncState.status) {
+                                            com.example.data.repository.HealthConnectSyncStatus.SYNCING -> CategoryBlue
+                                            com.example.data.repository.HealthConnectSyncStatus.SYNC_ERROR -> HealthDanger
+                                            else -> if (isConnected) HealthSuccess else HealthWarning
+                                        }
+                                    )
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = if (isConnected) uiState.syncState.message else "Health Connect not connected",
-                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                                color = TextPrimary
-                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = when {
+                                        uiState.syncState.status == com.example.data.repository.HealthConnectSyncStatus.SYNCING -> "Refreshing · saved data stays visible"
+                                        isConnected -> uiState.syncState.message
+                                        else -> "Health Connect not connected"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                    color = TextPrimary,
+                                    maxLines = 2
+                                )
+                                uiState.syncState.lastSyncTime?.let { syncedAt ->
+                                    Text(
+                                        text = "Last successful sync · ${SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(syncedAt))}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextTertiary
+                                    )
+                                }
+                            }
                         }
 
                         Button(
@@ -562,11 +468,15 @@ fun HomeScreen(
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                             modifier = Modifier.height(34.dp)
                         ) {
-                            Text(
-                                text = if (isConnected) "Sync Now" else "Connect",
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                color = WarmSurface
-                            )
+                            if (uiState.syncState.status == com.example.data.repository.HealthConnectSyncStatus.SYNCING) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), color = WarmSurface, strokeWidth = 2.dp)
+                            } else {
+                                Text(
+                                    text = if (isConnected) "Sync Now" else "Connect",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = WarmSurface
+                                )
+                            }
                         }
                     }
                 }
@@ -669,14 +579,89 @@ fun HomeScreen(
             }
         }
 
-        // Floating SOS Button
         FloatingSosTriggerButton(
             onHoldComplete = {
-                viewModel.sosManager.startCountdown(uiState.contacts, currentUserName)
+                onSosRequested?.invoke(uiState.contacts, currentUserName)
+                    ?: viewModel.sosManager.startCountdown(uiState.contacts, currentUserName)
             },
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 20.dp, bottom = 24.dp)
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 18.dp)
         )
+    }
+}
+
+@Composable
+private fun CategoryShortcutsGrid(onNavigateToCategory: (String) -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            CategoryIconItem(
+                title = "Activity",
+                icon = Icons.AutoMirrored.Filled.DirectionsWalk,
+                iconTint = CategoryOrange,
+                iconBg = CategoryOrangeBg,
+                onClick = { onNavigateToCategory("Activity") },
+                modifier = Modifier.weight(1f)
+            )
+            CategoryIconItem(
+                title = "Sleep",
+                icon = Icons.Default.Bedtime,
+                iconTint = CategoryPurple,
+                iconBg = CategoryPurpleBg,
+                onClick = { onNavigateToCategory("Sleep") },
+                modifier = Modifier.weight(1f)
+            )
+            CategoryIconItem(
+                title = "Heart",
+                icon = Icons.Default.Favorite,
+                iconTint = CategoryRed,
+                iconBg = CategoryRedBg,
+                onClick = { onNavigateToCategory("Heart") },
+                modifier = Modifier.weight(1f)
+            )
+            CategoryIconItem(
+                title = "Nutrition",
+                icon = Icons.Default.Restaurant,
+                iconTint = CategoryGreen,
+                iconBg = CategoryGreenBg,
+                onClick = { onNavigateToCategory("Nutrition") },
+                modifier = Modifier.weight(1f)
+            )
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            CategoryIconItem(
+                title = "Mental Health",
+                icon = Icons.Default.Psychology,
+                iconTint = CategoryTeal,
+                iconBg = CategoryTealBg,
+                onClick = { onNavigateToCategory("MentalHealth") },
+                modifier = Modifier.weight(1f)
+            )
+            CategoryIconItem(
+                title = "Cycle",
+                icon = Icons.Default.LocalFlorist,
+                iconTint = CategoryPink,
+                iconBg = CategoryPinkBg,
+                onClick = { onNavigateToCategory("Cycle") },
+                modifier = Modifier.weight(1f)
+            )
+            CategoryIconItem(
+                title = "Hydration",
+                icon = Icons.Default.WaterDrop,
+                iconTint = CategoryBlue,
+                iconBg = CategoryBlueBg,
+                onClick = { onNavigateToCategory("Hydration") },
+                modifier = Modifier.weight(1f)
+            )
+            CategoryIconItem(
+                title = "More",
+                icon = Icons.Default.MoreHoriz,
+                iconTint = CategoryGrey,
+                iconBg = CategoryGreyBg,
+                onClick = { onNavigateToCategory("More") },
+                modifier = Modifier.weight(1f)
+            )
+        }
     }
 }

@@ -14,6 +14,7 @@ import com.example.domain.model.HealthMetricType
 import com.example.domain.model.HealthRecord
 import com.example.domain.model.SosSession
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.SetOptions
@@ -90,20 +91,36 @@ class FirestoreSyncManager(private val context: Context) {
     suspend fun saveChatMessage(userId: String, sessionId: String, title: String, message: ChatMessage) {
         if (userId.isBlank()) return
         require(sessionId.isNotBlank() && message.text.length <= 12_000)
+        check(FirebaseAuth.getInstance().currentUser?.uid == userId) {
+            "The signed-in Firebase account changed before chat history sync."
+        }
         val session = firestore.collection("users").document(userId)
             .collection("chat_sessions").document(sessionId)
-        session.set(
-            mapOf("id" to sessionId, "title" to title.take(80), "updatedAt" to message.timestamp),
+        val batch = firestore.batch()
+        batch.set(
+            session,
+            mapOf(
+                "id" to sessionId,
+                "userId" to userId,
+                "title" to title.take(80),
+                "updatedAt" to message.timestamp,
+                "updatedAtServer" to FieldValue.serverTimestamp()
+            ),
             SetOptions.merge()
-        ).await()
-        session.collection("messages").document(message.id).set(
+        )
+        batch.set(
+            session.collection("messages").document(message.id),
             mapOf(
                 "id" to message.id,
+                "userId" to userId,
                 "sender" to message.sender.name,
                 "text" to message.text,
-                "timestamp" to message.timestamp
-            )
-        ).await()
+                "timestamp" to message.timestamp,
+                "createdAtServer" to FieldValue.serverTimestamp()
+            ),
+            SetOptions.merge()
+        )
+        batch.commit().await()
     }
 
     suspend fun getChatSessions(userId: String): List<ChatSessionSummary> {

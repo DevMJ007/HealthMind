@@ -41,6 +41,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun InsightsScreen(
     viewModel: HealthMindViewModel,
+    onSosRequested: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -84,12 +85,13 @@ fun InsightsScreen(
         }
     }
 
-    Box(modifier = modifier.fillMaxSize().background(WarmBackground)) {
+    Column(modifier = modifier.fillMaxSize().background(WarmBackground)) {
         LazyColumn(
             modifier = Modifier
-                .fillMaxSize()
+                .weight(1f)
+                .fillMaxWidth()
                 .padding(horizontal = 16.dp),
-            contentPadding = PaddingValues(top = 16.dp, bottom = 100.dp),
+            contentPadding = PaddingValues(top = 16.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             item {
@@ -518,12 +520,15 @@ fun InsightsScreen(
             )
         }
 
-        // Floating SOS Action Button
-        FloatingSosTriggerButton(
-            onHoldComplete = { viewModel.sosManager.startCountdown() },
+        Row(
             modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 20.dp, bottom = 24.dp)
-        )
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.End
+        ) {
+            FloatingSosTriggerButton(
+                onHoldComplete = { onSosRequested?.invoke() ?: viewModel.sosManager.startCountdown(uiState.contacts) }
+            )
+        }
     }
 }

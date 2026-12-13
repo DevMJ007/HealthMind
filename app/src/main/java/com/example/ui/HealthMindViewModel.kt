@@ -8,6 +8,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.ChatMessage
 import com.example.ai.ChatSessionSummary
+import com.example.ai.ChatSyncStatus
 import com.example.ai.DocumentExtractionResult
 import com.example.ai.ExtractedBiomarker
 import com.example.ai.HealthIntelligenceEngine
@@ -45,6 +46,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -117,7 +119,11 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
     // Step tracking bridge - native sensor fallback
     private val stepCounterBridge = StepCounterSensorBridge(application)
     private val healthSyncMutex = Mutex()
+    private val chatHistorySyncMutex = Mutex()
     @Volatile private var activeDocumentUpload: Job? = null
+    private var activeAiRequestJob: Job? = null
+    private var activeAiResponseId: String? = null
+    private var pendingChatSyncJob: Job? = null
     private var activeChatSessionId = UUID.randomUUID().toString()
     private var loadedChatUserId: String? = null
 
@@ -193,6 +199,7 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         stepCounterBridge.startTracking()
         viewModelScope.launch {
             refreshDailyStepTotal()
+            activeUserId.value.takeIf { it.isNotBlank() }?.let(::retryPendingChatHistorySync)
             if (autoSync.value) {
                 syncHealthConnectNow(showNotifications = false)
             }
@@ -379,21 +386,51 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         }
         try {
             val sessions = firestoreSyncManager.getChatSessions(userId)
-            val latest = sessions.firstOrNull()
-            val messages = latest?.let { firestoreSyncManager.getChatMessages(userId, it.id) }.orEmpty()
-            if (latest != null) activeChatSessionId = latest.id
+            val pending = repository.getPendingChatMessages(userId)
+            val newestPending = pending.maxByOrNull { it.second.timestamp }
+            val latestRemote = sessions.firstOrNull()
+            val selectedSessionId = if (
+                newestPending != null &&
+                (latestRemote == null || newestPending.second.timestamp > latestRemote.updatedAt)
+            ) newestPending.first else latestRemote?.id
+            val remoteMessages = selectedSessionId?.let {
+                firestoreSyncManager.getChatMessages(userId, it)
+            }.orEmpty()
+            val localMessages = selectedSessionId?.let { repository.getLocalChatMessages(userId, it) }.orEmpty()
+            val messages = (remoteMessages + localMessages).distinctBy { it.id }.sortedBy { it.timestamp }
+            if (selectedSessionId != null) activeChatSessionId = selectedSessionId
+            val pendingSessions = pending.groupBy { it.first }.map { (sessionId, entries) ->
+                val title = sessions.firstOrNull { it.id == sessionId }?.title
+                    ?: entries.firstOrNull { it.second.sender == MessageSender.USER }?.second?.text?.take(80)
+                    ?: "Health conversation"
+                ChatSessionSummary(sessionId, title, entries.maxOfOrNull { it.second.timestamp } ?: 0L)
+            }
             _uiState.update {
                 it.copy(
-                    chatSessions = sessions,
+                    chatSessions = (sessions + pendingSessions).distinctBy { summary -> summary.id }
+                        .sortedByDescending { summary -> summary.updatedAt },
                     chatMessages = messages.ifEmpty { listOf(welcomeChatMessage()) },
                     activeChatSessionId = activeChatSessionId
                 )
             }
+            retryPendingChatHistorySync(userId)
         } catch (e: Exception) {
+            loadedChatUserId = null
+            val pending = runCatching { repository.getPendingChatMessages(userId) }.getOrDefault(emptyList())
+            val pendingSession = pending.maxByOrNull { it.second.timestamp }?.first
+            val localMessages = pendingSession?.let { repository.getLocalChatMessages(userId, it) }.orEmpty()
+            if (pendingSession != null) activeChatSessionId = pendingSession
             _uiState.update {
                 it.copy(
-                    chatSessions = emptyList(),
-                    chatMessages = listOf(welcomeChatMessage()),
+                    chatSessions = pending.groupBy { entry -> entry.first }.map { (sessionId, entries) ->
+                        ChatSessionSummary(
+                            sessionId,
+                            entries.firstOrNull { entry -> entry.second.sender == MessageSender.USER }?.second?.text?.take(80)
+                                ?: "Health conversation",
+                            entries.maxOfOrNull { entry -> entry.second.timestamp } ?: 0L
+                        )
+                    },
+                    chatMessages = localMessages.ifEmpty { listOf(welcomeChatMessage()) },
                     activeChatSessionId = activeChatSessionId,
                     notificationMessage = "Could not load saved chats. Check your connection and try again."
                 )
@@ -419,7 +456,11 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         val userId = activeUserId.value
         if (userId.isBlank() || sessionId.isBlank() || _uiState.value.isChatLoading) return
         viewModelScope.launch {
-            runCatching { firestoreSyncManager.getChatMessages(userId, sessionId) }
+            runCatching {
+                val remote = firestoreSyncManager.getChatMessages(userId, sessionId)
+                val local = repository.getLocalChatMessages(userId, sessionId)
+                (remote + local).distinctBy { it.id }.sortedBy { it.timestamp }
+            }
                 .onSuccess { messages ->
                     activeChatSessionId = sessionId
                     _uiState.update {
@@ -503,25 +544,53 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(notificationMessage = "Signed out successfully.") }
     }
 
-    fun syncHealthConnectNow(showNotifications: Boolean = true) {
+    fun syncHealthConnectNow(
+        showNotifications: Boolean = true,
+        force: Boolean = showNotifications,
+        allowRetry: Boolean = true
+    ) {
         viewModelScope.launch {
-            val lastAttempt = healthConnectBridge.lastSyncTimestamp.value
-            if (!showNotifications && lastAttempt != null &&
-                System.currentTimeMillis() - lastAttempt < 60_000L
+            val lastSuccess = healthConnectBridge.lastSuccessfulSyncTimestamp.value
+            if (!force && lastSuccess != null &&
+                System.currentTimeMillis() - lastSuccess < 60_000L
             ) {
-                refreshGrantedHealthCategories()
+                val granted = refreshGrantedHealthCategories()
+                if (granted.isEmpty()) {
+                    _uiState.update { state ->
+                        state.copy(
+                            syncState = state.syncState.copy(
+                                status = HealthConnectSyncStatus.PERMISSION_REQUIRED,
+                                message = "Health Connect permission is required to refresh health data."
+                            )
+                        )
+                    }
+                    return@launch
+                }
                 refreshDailyStepTotal()
                 _hourlyStepTotals.value = healthConnectBridge.fetchTodayHourlySteps()
+                val timeStr = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(lastSuccess))
+                _uiState.update { state ->
+                    state.copy(
+                        syncState = state.syncState.copy(
+                            status = if (healthConnectBridge.connectionState.value == HealthConnectConnectionState.CONNECTED) {
+                                HealthConnectSyncStatus.CONNECTED
+                            } else state.syncState.status,
+                            lastSyncTime = lastSuccess,
+                            message = "Health data is up to date · synced at $timeStr"
+                        )
+                    )
+                }
                 return@launch
             }
 
             if (!healthSyncMutex.tryLock()) return@launch
+            var shouldRetry = false
             try {
                 _uiState.update {
                     it.copy(
                         syncState = it.syncState.copy(
                             status = HealthConnectSyncStatus.SYNCING,
-                            message = "Checking health-data access…"
+                            message = "Refreshing Health Connect · saved data stays visible"
                         )
                     )
                 }
@@ -542,8 +611,9 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 } else {
                     emptyList()
                 }
-                healthConnectBridge.recordSyncCompleted(result.records.size)
+                healthConnectBridge.recordSyncCompleted(successful = syncSucceeded)
                 refreshDailyStepTotal()
+                shouldRetry = allowRetry && result.outcome == HealthSyncOutcome.FAILED
 
                 val granted = healthConnectBridge.grantedPermissions.value
                 val syncStatus = when (result.outcome) {
@@ -578,10 +648,11 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                             grantedCategories = granted,
                             message = displayMessage
                         ),
-                        notificationMessage = if (showNotifications) result.message else it.notificationMessage
+                        notificationMessage = if (showNotifications && !shouldRetry) result.message else it.notificationMessage
                     )
                 }
             } catch (e: Exception) {
+                shouldRetry = allowRetry
                 val message = e.message?.takeIf { it.isNotBlank() }
                     ?: "Health data could not be refreshed. Try again."
                 _uiState.update {
@@ -590,11 +661,15 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                             status = HealthConnectSyncStatus.SYNC_ERROR,
                             message = message
                         ),
-                        notificationMessage = if (showNotifications) message else it.notificationMessage
+                        notificationMessage = if (showNotifications && !shouldRetry) message else it.notificationMessage
                     )
                 }
             } finally {
                 healthSyncMutex.unlock()
+            }
+            if (shouldRetry) {
+                delay(2_000L)
+                syncHealthConnectNow(showNotifications = false, force = true, allowRetry = false)
             }
         }
     }
@@ -643,7 +718,11 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
     // AI Chat
     fun sendChatMessage(query: String) {
         if (query.isBlank() || _uiState.value.isChatLoading) return
-        val userMsg = ChatMessage(sender = MessageSender.USER, text = query)
+        val userMsg = ChatMessage(
+            sender = MessageSender.USER,
+            text = query,
+            syncStatus = if (activeUserId.value.isBlank()) ChatSyncStatus.SYNCED else ChatSyncStatus.PENDING
+        )
         _uiState.update { it.copy(chatMessages = it.chatMessages + userMsg, isChatLoading = true) }
         requestAiAnswer(query, activeChatSessionId, userMsg)
     }
@@ -662,13 +741,47 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         requestAiAnswer(query, activeChatSessionId, userMessage = null)
     }
 
+    fun retryChatHistorySync(message: ChatMessage, sessionId: String = activeChatSessionId) {
+        val userId = activeUserId.value
+        if (userId.isBlank() || sessionId.isBlank()) return
+        persistChatMessageBestEffort(userId, sessionId, message.copy(syncStatus = ChatSyncStatus.PENDING))
+    }
+
+    fun cancelAiResponse() {
+        val responseId = activeAiResponseId ?: return
+        activeAiRequestJob?.cancel()
+        _uiState.update { state ->
+            state.copy(chatMessages = state.chatMessages.map { message ->
+                if (message.id == responseId) message.copy(
+                    text = "Response stopped. You can retry when ready.",
+                    isError = true
+                ) else message
+            })
+        }
+    }
+
     private fun requestAiAnswer(query: String, sessionId: String, userMessage: ChatMessage?) {
-        viewModelScope.launch {
+        val responseId = UUID.randomUUID().toString()
+        val history = _uiState.value.chatMessages.dropLast(1).let { messages ->
+            if (userMessage == null && messages.lastOrNull()?.sender == MessageSender.USER) messages.dropLast(1) else messages
+        }
+        _uiState.update {
+            it.copy(
+                chatMessages = it.chatMessages + ChatMessage(
+                    id = responseId,
+                    sender = MessageSender.AI_ASSISTANT,
+                    text = "Generating response…",
+                    isSafetyVerified = false
+                )
+            )
+        }
+        activeAiResponseId = responseId
+        lateinit var requestJob: Job
+        requestJob = viewModelScope.launch {
             val uid = activeUserId.value
             if (uid.isNotBlank() && userMessage != null) {
-                persistChatMessageBestEffort(uid, sessionId, userMessage, "Your question could not be synced to chat history.")
+                persistChatMessageBestEffort(uid, sessionId, userMessage)
             }
-            val history = _uiState.value.chatMessages.dropLast(1)
             try {
                 val aiMessage = aiEngine.answerHealthQuery(
                     userQuery = query,
@@ -680,21 +793,40 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                         StepCounterSensorBridge.StepDataSource.HEALTH_CONNECT -> "Health Connect"
                         StepCounterSensorBridge.StepDataSource.DEVICE_SENSOR -> "the phone's step counter"
                         StepCounterSensorBridge.StepDataSource.NONE -> "the connected step source"
+                    },
+                    onPartialResponse = { partialText ->
+                        _uiState.update { state ->
+                            state.copy(
+                                chatMessages = state.chatMessages.map { message ->
+                                    if (message.id == responseId) message.copy(text = partialText) else message
+                                }
+                            )
+                        }
                     }
                 )
-                _uiState.update { it.copy(chatMessages = it.chatMessages + aiMessage) }
+                val completedMessage = aiMessage.copy(
+                    id = responseId,
+                    syncStatus = if (uid.isBlank()) ChatSyncStatus.SYNCED else ChatSyncStatus.PENDING
+                )
+                _uiState.update { state ->
+                    state.copy(
+                        chatMessages = state.chatMessages.map { message ->
+                            if (message.id == responseId) completedMessage else message
+                        }
+                    )
+                }
                 if (uid.isNotBlank()) {
-                    persistChatMessageBestEffort(uid, sessionId, aiMessage, "The reply is shown, but it could not be saved to chat history.")
+                    persistChatMessageBestEffort(uid, sessionId, completedMessage)
                 }
             } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                _uiState.update {
-                    it.copy(
-                        chatMessages = it.chatMessages + ChatMessage(
-                            sender = MessageSender.AI_ASSISTANT,
-                            text = "The AI request timed out. Check your connection and try again.",
-                            isSafetyVerified = false,
-                            isError = true
-                        )
+                _uiState.update { state ->
+                    state.copy(
+                        chatMessages = state.chatMessages.map { message ->
+                            if (message.id == responseId) message.copy(
+                                text = "The AI request timed out. Check your connection and try again.",
+                                isError = true
+                            ) else message
+                        }
                     )
                 }
             } catch (e: CancellationException) {
@@ -705,36 +837,79 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                     e is kotlinx.coroutines.TimeoutCancellationException -> "The AI request timed out. Check your connection and retry."
                     else -> aiFailureMessage(e)
                 }
-                val errorMessage = ChatMessage(
-                    sender = MessageSender.AI_ASSISTANT,
-                    text = detail,
-                    isSafetyVerified = false,
-                    isError = true
-                )
-                _uiState.update { it.copy(chatMessages = it.chatMessages + errorMessage, isChatLoading = false) }
+                _uiState.update { state ->
+                    state.copy(
+                        chatMessages = state.chatMessages.map { message ->
+                            if (message.id == responseId) message.copy(text = detail, isError = true) else message
+                        },
+                        isChatLoading = false
+                    )
+                }
             } finally {
                 _uiState.update { it.copy(isChatLoading = false) }
+                if (activeAiRequestJob === requestJob) {
+                    activeAiRequestJob = null
+                    activeAiResponseId = null
+                }
             }
         }
+        activeAiRequestJob = requestJob
     }
 
     private fun persistChatMessageBestEffort(
         userId: String,
         sessionId: String,
-        message: ChatMessage,
-        failureMessage: String
+        message: ChatMessage
     ) {
-        viewModelScope.launch {
+        viewModelScope.launch { syncChatMessageBestEffort(userId, sessionId, message) }
+    }
+
+    private suspend fun syncChatMessageBestEffort(userId: String, sessionId: String, message: ChatMessage) {
+        _uiState.update { state ->
+            state.copy(chatMessages = state.chatMessages.map { current ->
+                if (current.id == message.id) current.copy(syncStatus = ChatSyncStatus.PENDING) else current
+            })
+        }
+        try {
+            repository.saveChatMessageLocally(userId, sessionId, message, ChatSyncStatus.PENDING)
+            withTimeout(8_000L) {
+                chatHistorySyncMutex.withLock { persistChatMessage(userId, sessionId, message) }
+            }
+            repository.setChatMessageSyncStatus(userId, message.id, ChatSyncStatus.SYNCED)
+            updateChatMessageSyncStatus(message.id, ChatSyncStatus.SYNCED)
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            runCatching { repository.setChatMessageSyncStatus(userId, message.id, ChatSyncStatus.FAILED) }
+            updateChatMessageSyncStatus(message.id, ChatSyncStatus.FAILED)
+            Log.w("HealthMindAI", "Chat history sync timed out; message remains saved locally.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            runCatching { repository.setChatMessageSyncStatus(userId, message.id, ChatSyncStatus.FAILED) }
+            updateChatMessageSyncStatus(message.id, ChatSyncStatus.FAILED)
+            Log.w("HealthMindAI", "Chat history sync failed (${e.javaClass.simpleName}).")
+        }
+    }
+
+    private fun updateChatMessageSyncStatus(messageId: String, status: ChatSyncStatus) {
+        _uiState.update { state ->
+            state.copy(chatMessages = state.chatMessages.map { message ->
+                if (message.id == messageId) message.copy(syncStatus = status) else message
+            })
+        }
+    }
+
+    private fun retryPendingChatHistorySync(userId: String) {
+        if (userId.isBlank() || pendingChatSyncJob?.isActive == true) return
+        pendingChatSyncJob = viewModelScope.launch {
             try {
-                withTimeout(8_000L) { persistChatMessage(userId, sessionId, message) }
-            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                Log.w("HealthMindAI", "Chat history sync timed out.")
-                _uiState.update { state -> state.copy(notificationMessage = failureMessage) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w("HealthMindAI", "Chat history sync failed (${e.javaClass.simpleName}).")
-                _uiState.update { state -> state.copy(notificationMessage = failureMessage) }
+                runCatching { repository.getPendingChatMessages(userId) }
+                    .getOrDefault(emptyList())
+                    .take(8)
+                    .forEach { (sessionId, message) ->
+                        syncChatMessageBestEffort(userId, sessionId, message)
+                    }
+            } finally {
+                pendingChatSyncJob = null
             }
         }
     }
@@ -793,8 +968,10 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
 
     private suspend fun persistChatMessage(userId: String, sessionId: String, message: ChatMessage) {
         val existing = _uiState.value.chatSessions.firstOrNull { it.id == sessionId }
-        val title = existing?.title ?: _uiState.value.chatMessages
-            .lastOrNull { it.sender == MessageSender.USER }?.text.orEmpty().take(80).ifBlank { "Health conversation" }
+        val title = existing?.title
+            ?: message.takeIf { it.sender == MessageSender.USER }?.text?.take(80)
+            ?: _uiState.value.chatMessages.lastOrNull { it.sender == MessageSender.USER }?.text?.take(80)
+            ?: "Health conversation"
         firestoreSyncManager.saveChatMessage(userId, sessionId, title, message)
         val session = ChatSessionSummary(sessionId, title, message.timestamp)
         _uiState.update { state ->
@@ -998,7 +1175,7 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 val records = draft.analysis.biomarkers.mapIndexedNotNull { index, biomarker ->
                     biomarker.toHealthRecord(draft.id, index)
                 }
-                if (records.isNotEmpty()) repository.addRecords(records)
+                if (records.isNotEmpty()) repository.addRecordsLocalFirst(records)
                 _uiState.update {
                     it.copy(
                         isSavingDocumentReview = false,
@@ -1007,7 +1184,7 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                         notificationMessage = if (records.isEmpty()) {
                             "Medical report saved. Its extracted values remain in report history and were not added to dated health records."
                         } else {
-                            "Medical report reviewed and saved with ${records.size} dated health record(s)."
+                            "Medical report saved with ${records.size} extracted value(s). They are available now; account sync continues in the background."
                         }
                     )
                 }

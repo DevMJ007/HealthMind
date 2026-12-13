@@ -3,19 +3,26 @@ package com.example.data.repository
 import android.content.Context
 import androidx.room.Room
 import androidx.room.withTransaction
+import com.example.ai.ChatMessage
+import com.example.ai.ChatSyncStatus
+import com.example.ai.MessageSender
 import com.example.data.local.AppDatabase
+import com.example.data.local.ChatMessageEntity
 import com.example.data.local.EmergencyContactEntity
 import com.example.data.local.HealthDocumentEntity
 import com.example.data.local.HealthRecordEntity
 import com.example.data.local.SosHistoryEntity
 import com.example.domain.model.*
 import com.example.firebase.FirestoreSyncManager
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -52,7 +59,7 @@ class HealthRepository(private val context: Context) {
             context.applicationContext,
             AppDatabase::class.java,
             "healthmind_database.db"
-        ).addMigrations(AppDatabase.MIGRATION_1_2).build()
+        ).addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3).build()
     }
 
     private val recordDao = db.healthRecordDao()
@@ -115,6 +122,7 @@ class HealthRepository(private val context: Context) {
 
     private val prefs = context.getSharedPreferences("healthmind_repo_prefs", Context.MODE_PRIVATE)
     private val firestoreSync = FirestoreSyncManager(context.applicationContext)
+    private val cloudWriteScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private fun readSavedUserId(): String {
         return context.getSharedPreferences("healthmind_auth_prefs", Context.MODE_PRIVATE)
@@ -134,6 +142,18 @@ class HealthRepository(private val context: Context) {
         recordDao.insertRecords(records.map { it.toEntity(uid) })
         if (uid.isNotEmpty()) {
             firestoreSync.syncHealthRecordsBatch(records, uid)
+        }
+    }
+
+    /** Saves locally first so document review never waits for a Firestore network round trip. */
+    suspend fun addRecordsLocalFirst(records: List<HealthRecord>) = withContext(Dispatchers.IO) {
+        if (records.isEmpty()) return@withContext
+        val uid = currentUserId()
+        recordDao.insertRecords(records.map { it.toEntity(uid) })
+        if (uid.isNotEmpty()) {
+            cloudWriteScope.launch {
+                firestoreSync.syncHealthRecordsBatch(records, uid)
+            }
         }
     }
 
@@ -187,6 +207,61 @@ class HealthRepository(private val context: Context) {
     suspend fun addSosHistory(history: SosHistoryEntity) = withContext(Dispatchers.IO) {
         sosDao.insertHistory(history.copy(userId = currentUserId()))
     }
+
+    suspend fun saveChatMessageLocally(
+        userId: String,
+        sessionId: String,
+        message: ChatMessage,
+        syncStatus: ChatSyncStatus
+    ) = withContext(Dispatchers.IO) {
+        require(userId.isNotBlank() && sessionId.isNotBlank())
+        db.chatMessageDao().upsert(
+            ChatMessageEntity(
+                id = message.id,
+                userId = userId,
+                sessionId = sessionId,
+                sender = message.sender.name,
+                text = message.text,
+                timestamp = message.timestamp,
+                syncStatus = syncStatus.name
+            )
+        )
+    }
+
+    suspend fun setChatMessageSyncStatus(userId: String, messageId: String, status: ChatSyncStatus) =
+        withContext(Dispatchers.IO) {
+            db.chatMessageDao().setSyncStatus(userId, messageId, status.name)
+        }
+
+    suspend fun getLocalChatMessages(userId: String, sessionId: String): List<ChatMessage> =
+        withContext(Dispatchers.IO) {
+            db.chatMessageDao().getMessages(userId, sessionId).mapNotNull { entity ->
+                val sender = runCatching { MessageSender.valueOf(entity.sender) }.getOrNull() ?: return@mapNotNull null
+                ChatMessage(
+                    id = entity.id,
+                    sender = sender,
+                    text = entity.text,
+                    timestamp = entity.timestamp,
+                    syncStatus = runCatching { ChatSyncStatus.valueOf(entity.syncStatus) }
+                        .getOrDefault(ChatSyncStatus.FAILED)
+                )
+            }
+        }
+
+    suspend fun getPendingChatMessages(userId: String): List<Pair<String, ChatMessage>> =
+        withContext(Dispatchers.IO) {
+            db.chatMessageDao().getPendingMessages(userId).mapNotNull { entity ->
+                val sender = runCatching { MessageSender.valueOf(entity.sender) }.getOrNull() ?: return@mapNotNull null
+                entity.sessionId to ChatMessage(
+                    id = entity.id,
+                    sender = sender,
+                    text = entity.text,
+                    timestamp = entity.timestamp,
+                    syncStatus = runCatching { ChatSyncStatus.valueOf(entity.syncStatus) }
+                        .getOrDefault(ChatSyncStatus.FAILED)
+                )
+            }
+        }
 
     suspend fun addDocument(doc: HealthDocumentEntity) = withContext(Dispatchers.IO) {
         docDao.insertDocument(doc.copy(userId = currentUserId()))

@@ -35,6 +35,7 @@ import java.util.*
 @Composable
 fun HealthScreen(
     viewModel: HealthMindViewModel,
+    onSosRequested: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -335,7 +336,7 @@ fun HealthScreen(
 
         // Floating SOS trigger
         FloatingSosTriggerButton(
-            onHoldComplete = { viewModel.sosManager.startCountdown() },
+            onHoldComplete = { onSosRequested?.invoke() ?: viewModel.sosManager.startCountdown(uiState.contacts) },
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(end = 20.dp, bottom = 24.dp)

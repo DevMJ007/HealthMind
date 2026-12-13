@@ -96,14 +96,30 @@ interface HealthDocumentDao {
     suspend fun deleteDocument(id: String, userId: String)
 }
 
+@Dao
+interface ChatMessageDao {
+    @Query("SELECT * FROM chat_messages WHERE userId = :userId AND sessionId = :sessionId ORDER BY timestamp ASC")
+    suspend fun getMessages(userId: String, sessionId: String): List<ChatMessageEntity>
+
+    @Query("SELECT * FROM chat_messages WHERE userId = :userId AND syncStatus != 'SYNCED' ORDER BY timestamp ASC")
+    suspend fun getPendingMessages(userId: String): List<ChatMessageEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(message: ChatMessageEntity)
+
+    @Query("UPDATE chat_messages SET syncStatus = :syncStatus WHERE userId = :userId AND id = :messageId")
+    suspend fun setSyncStatus(userId: String, messageId: String, syncStatus: String)
+}
+
 @Database(
     entities = [
         HealthRecordEntity::class,
         EmergencyContactEntity::class,
         SosHistoryEntity::class,
-        HealthDocumentEntity::class
+        HealthDocumentEntity::class,
+        ChatMessageEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -111,6 +127,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun emergencyContactDao(): EmergencyContactDao
     abstract fun sosHistoryDao(): SosHistoryDao
     abstract fun healthDocumentDao(): HealthDocumentDao
+    abstract fun chatMessageDao(): ChatMessageDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -124,6 +141,18 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE health_documents ADD COLUMN extractedJson TEXT NOT NULL DEFAULT '[]'")
                 db.execSQL("ALTER TABLE health_documents ADD COLUMN fileSizeBytes INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE health_documents ADD COLUMN reviewStatus TEXT NOT NULL DEFAULT 'pending_review'")
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS chat_messages (" +
+                        "id TEXT NOT NULL, userId TEXT NOT NULL, sessionId TEXT NOT NULL, " +
+                        "sender TEXT NOT NULL, text TEXT NOT NULL, timestamp INTEGER NOT NULL, " +
+                        "syncStatus TEXT NOT NULL, PRIMARY KEY(id))"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_chat_messages_userId_sessionId_timestamp ON chat_messages(userId, sessionId, timestamp)")
             }
         }
     }

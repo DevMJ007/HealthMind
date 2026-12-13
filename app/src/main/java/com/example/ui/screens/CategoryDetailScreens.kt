@@ -50,6 +50,7 @@ fun ActivityDetailScreen(
     val dailyStepTotal by viewModel.dailyStepTotal.collectAsState()
     val hourlyStepTotals by viewModel.hourlyStepTotals.collectAsState()
     val goals by viewModel.goals.collectAsState()
+    val autoSyncEnabled by viewModel.autoSync.collectAsState()
     var selectedTab by remember { mutableStateOf(0) }
     val tabs = listOf("Day", "Week", "Month")
     val selectedPeriod = when (selectedTab) {
@@ -62,19 +63,22 @@ fun ActivityDetailScreen(
         it.type == HealthMetricType.STEPS && range.contains(it.timestamp) && it.value.isFinite() && it.value >= 0.0
     }
     val storedStepTotalsByDay = dailyStepTotalsByDate(stepRecords, range.zone)
-    val storedSteps = storedStepTotalsByDay.values.sum()
-    val sensorFallback = if (selectedPeriod == HealthPeriod.DAY && storedSteps == 0L) dailyStepTotal else 0L
-    val stepsValue = storedSteps + sensorFallback
-    val hasStepData = storedStepTotalsByDay.isNotEmpty() || sensorFallback > 0L
-    val goalForTab = (goals.dailySteps.toLong().coerceAtLeast(1L) * range.elapsedDays).coerceAtLeast(1L)
+    val stepsByDay = storedStepTotalsByDay.toMutableMap()
+    if (dailyStepTotal > 0L) stepsByDay[range.currentDate] = dailyStepTotal
+    val chartDates = (0 until range.periodDays.toInt()).map { range.startDate.plusDays(it.toLong()) }
+    // Use the same live total as the dashboard for today. The persisted aggregate can
+    // lag Health Connect until the next full sync, so prefer the live query when present.
+    val stepsValue = if (selectedPeriod == HealthPeriod.DAY && dailyStepTotal > 0L) {
+        dailyStepTotal
+    } else {
+        chartDates.sumOf { stepsByDay[it] ?: 0L }
+    }
+    val hasStepData = stepsValue > 0L
+    val goalForTab = (goals.dailySteps.toLong().coerceAtLeast(1L) * range.periodDays).coerceAtLeast(1L)
     val progressFraction = (stepsValue.toFloat() / goalForTab.toFloat()).coerceIn(0f, 1f)
     val latestCalories = uiState.records
         .filter { it.type == HealthMetricType.CALORIES && range.contains(it.timestamp) && it.value.isFinite() }
         .maxByOrNull { it.timestamp }
-    val localZone = range.zone
-    val stepsByDay = storedStepTotalsByDay.toMutableMap()
-    if (sensorFallback > 0L) stepsByDay[range.currentDate] = sensorFallback
-    val chartDates = (0 until range.elapsedDays.toInt()).map { range.startDate.plusDays(it.toLong()) }
     val isHourlyChart = selectedPeriod == HealthPeriod.DAY
     val hourlyChartAvailable = hourlyStepTotals.isNotEmpty() && hourlyStepTotals.any { it > 0L }
     val chartValues = if (isHourlyChart) {
@@ -98,7 +102,9 @@ fun ActivityDetailScreen(
     val baseline = uiState.baselines[HealthMetricType.STEPS]
     val stepsBaseline = if (baseline != null && baseline.sampleCount >= 3) baseline else null
 
-    LaunchedEffect(viewModel) { viewModel.syncHealthConnectNow(showNotifications = false) }
+    LaunchedEffect(viewModel, autoSyncEnabled) {
+        if (autoSyncEnabled) viewModel.syncHealthConnectNow(showNotifications = false)
+    }
 
     Column(
         modifier = Modifier
@@ -184,20 +190,20 @@ fun ActivityDetailScreen(
                             size = 190.dp
                         )
                     } else {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                CircularGoalProgress(
-                                    progress = 0f,
-                                    primaryText = "No data",
-                                    secondaryText = "Steps",
-                                    subText = "No step records for this period",
-                                    progressColor = CategoryOrange,
-                                    trackColor = CategoryOrangeBg,
-                                    size = 190.dp
-                                )
-                                TextButton(onClick = { viewModel.syncHealthConnectNow() }) {
-                                    Text("Check Health Connect access")
-                                }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularGoalProgress(
+                                progress = 0f,
+                                primaryText = "No data",
+                                secondaryText = "Steps",
+                                subText = "No step records available for this period",
+                                progressColor = CategoryOrange,
+                                trackColor = CategoryOrangeBg,
+                                size = 190.dp
+                            )
+                            TextButton(onClick = { viewModel.syncHealthConnectNow() }) {
+                                Text("Check Health Connect access")
                             }
+                        }
                     }
                 }
             }
@@ -220,7 +226,7 @@ fun ActivityDetailScreen(
                     )
                     MiniStatCard(
                         title = "Days with data",
-                        value = storedStepTotalsByDay.size.let { count -> if (sensorFallback > 0L && count == 0) "1" else count.toString() },
+                        value = chartDates.count { (stepsByDay[it] ?: 0L) > 0L }.toString(),
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -1063,7 +1069,6 @@ fun DetailHeader(title: String, onBack: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .statusBarsPadding()
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {

@@ -32,6 +32,14 @@ data class HealthPeriodRange(
     val elapsedDays: Long
         get() = ChronoUnit.DAYS.between(startDate, currentDate).coerceAtLeast(0L) + 1L
 
+    /** Number of calendar days represented by the selected period, including future days. */
+    val periodDays: Long
+        get() = when (period) {
+            HealthPeriod.DAY -> 1L
+            HealthPeriod.WEEK -> 7L
+            HealthPeriod.MONTH -> currentDate.lengthOfMonth().toLong()
+        }
+
     fun contains(timestamp: Long): Boolean {
         val instant = Instant.ofEpochMilli(timestamp)
         return !instant.isBefore(start) && instant.isBefore(endExclusive)

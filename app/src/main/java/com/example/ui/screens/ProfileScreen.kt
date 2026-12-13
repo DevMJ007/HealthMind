@@ -22,6 +22,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.BuildConfig
 import com.example.auth.AuthState
 import com.example.healthconnect.HealthConnectConnectionState
 import com.example.ui.HealthMindViewModel
@@ -32,7 +33,7 @@ import java.util.Locale
 
 private enum class ProfileSubScreen {
     NONE, PERSONAL_INFO, CONNECTED_APPS, HEALTH_GOALS, EMERGENCY_CONTACTS,
-    NOTIFICATIONS, PRIVACY_SECURITY, HELP_SUPPORT
+    NOTIFICATIONS, PRIVACY_SECURITY, HELP_SUPPORT, APP_CHECK_DEBUG
 }
 
 @Composable
@@ -61,6 +62,7 @@ fun ProfileScreen(
         subScreen == ProfileSubScreen.NOTIFICATIONS -> NotificationsScreen(viewModel) { subScreen = ProfileSubScreen.NONE }
         subScreen == ProfileSubScreen.PRIVACY_SECURITY -> PrivacySecurityScreen(viewModel) { subScreen = ProfileSubScreen.NONE }
         subScreen == ProfileSubScreen.HELP_SUPPORT -> HelpSupportScreen { subScreen = ProfileSubScreen.NONE }
+        subScreen == ProfileSubScreen.APP_CHECK_DEBUG -> AppCheckDebugTokenScreen { subScreen = ProfileSubScreen.NONE }
         showSettings -> SettingsSubScreen(viewModel, onBack = { showSettings = false })
         else -> ProfileMainContent(
             viewModel = viewModel,
@@ -100,7 +102,6 @@ private fun ProfileMainContent(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .statusBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
@@ -219,6 +220,15 @@ private fun ProfileMainContent(
                             title = "Help & Support",
                             onClick = { onOpen(ProfileSubScreen.HELP_SUPPORT) }
                         )
+                        if (BuildConfig.DEBUG) {
+                            HorizontalDivider(color = WarmBorder, modifier = Modifier.padding(horizontal = 16.dp))
+                            ProfileMenuItem(
+                                icon = Icons.Default.Key,
+                                title = "App Check debug token",
+                                subtitle = "Copy the token for Firebase Console",
+                                onClick = { onOpen(ProfileSubScreen.APP_CHECK_DEBUG) }
+                            )
+                        }
                     }
                 }
             }
@@ -263,7 +273,6 @@ fun SettingsSubScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .statusBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {

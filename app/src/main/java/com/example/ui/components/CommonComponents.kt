@@ -63,14 +63,14 @@ fun DashboardOverviewCard(
         border = CardDefaults.outlinedCardBorder().copy(brush = Brush.linearGradient(listOf(WarmBorder, WarmBorder))),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
         modifier = modifier
-            .height(134.dp)
+            .height(124.dp)
             .clickable(onClick = onClick)
             .testTag("dashboard_card_${title.lowercase().replace(" ", "_")}")
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 13.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             // Top Row: Icon + Label with guaranteed alignment
@@ -617,7 +617,7 @@ fun FloatingSosTriggerButton(
                     listOf(HealthDanger, AccentTerracotta)
                 )
             )
-            .border(3.dp, WarmSurface, CircleShape)
+            .border(1.dp, HealthDanger.copy(alpha = 0.22f), CircleShape)
             .testTag("floating_sos_button")
             .pointerInput(Unit) {
                 detectTapGestures(
