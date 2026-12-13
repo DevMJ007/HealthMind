@@ -60,7 +60,7 @@ object HealthPeriods {
     fun current(
         period: HealthPeriod,
         now: ZonedDateTime = ZonedDateTime.now(),
-        firstDayOfWeek: Int = WeekFields.of(Locale.getDefault()).firstDayOfWeek.value
+        firstDayOfWeek: Int = WeekFields.ISO.firstDayOfWeek.value
     ): HealthPeriodRange {
         val zone = now.zone
         val today = now.toLocalDate()

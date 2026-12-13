@@ -26,6 +26,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -42,6 +43,10 @@ import com.example.ui.theme.*
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.*
 
 @Composable
@@ -462,71 +467,107 @@ fun InteractiveTrendChart(
     points: List<Pair<Long, Double>>,
     baselineValue: Double?,
     unit: String,
+    windowDays: Int = 7,
     modifier: Modifier = Modifier
 ) {
+    val days = windowDays.coerceIn(1, 365)
+    val zone = remember { ZoneId.systemDefault() }
+    val today = LocalDate.now(zone)
+    val firstDate = today.minusDays((days - 1).toLong())
+    val dateFormatter = remember { DateTimeFormatter.ofPattern("MMM d", Locale.getDefault()) }
+
     if (points.isEmpty()) {
         Box(
             modifier = modifier
                 .fillMaxWidth()
-                .height(160.dp)
+                .height(150.dp)
                 .background(WarmSurfaceVariant, RoundedCornerShape(16.dp)),
             contentAlignment = Alignment.Center
         ) {
             Text(
-                text = "No recorded trend data yet",
+                text = "No dated readings in this period. Sync or log health data to see a trend.",
                 style = MaterialTheme.typography.bodySmall,
-                color = TextSecondary
+                color = TextSecondary,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 24.dp)
             )
         }
         return
     }
 
-    val minVal = (points.minOf { it.second } * 0.9).coerceAtLeast(0.0)
-    val maxVal = (points.maxOf { it.second } * 1.1).coerceAtLeast(minVal + 1.0)
+    val validPoints = points.filter { it.second.isFinite() && it.second >= 0.0 }
+    if (validPoints.isEmpty()) {
+        Box(
+            modifier = modifier.fillMaxWidth().height(150.dp)
+                .background(WarmSurfaceVariant, RoundedCornerShape(16.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Text("No valid readings in this period", color = TextSecondary)
+        }
+        return
+    }
+    val minVal = (validPoints.minOf { it.second } * 0.9).coerceAtLeast(0.0)
+    val maxVal = (validPoints.maxOf { it.second } * 1.1).coerceAtLeast(minVal + 1.0)
     val valRange = (maxVal - minVal).coerceAtLeast(1.0)
 
-    Box(
+    Column(
         modifier = modifier
             .fillMaxWidth()
-            .height(160.dp)
             .background(WarmSurface, RoundedCornerShape(16.dp))
             .border(1.dp, WarmBorder, RoundedCornerShape(16.dp))
-            .padding(12.dp)
+            .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
+        Canvas(modifier = Modifier.fillMaxWidth().height(128.dp)) {
             val w = size.width
             val h = size.height
-            val stepX = w / (points.size - 1).coerceAtLeast(1)
-
-            val path = Path()
-            val fillPath = Path()
-
-            points.forEachIndexed { i, (_, v) ->
-                val x = i * stepX
-                val y = h - (((v - minVal) / valRange) * h).toFloat()
-                if (i == 0) {
-                    path.moveTo(x, y)
-                    fillPath.moveTo(x, h)
-                    fillPath.lineTo(x, y)
-                } else {
-                    path.lineTo(x, y)
-                    fillPath.lineTo(x, y)
-                }
+            val gridColor = TextTertiary.copy(alpha = 0.18f)
+            for (line in 1..3) {
+                val y = h * line / 4f
+                drawLine(gridColor, Offset(0f, y), Offset(w, y), strokeWidth = 1.dp.toPx())
             }
-            fillPath.lineTo(w, h)
-            fillPath.close()
 
-            drawPath(
-                path = fillPath,
-                brush = Brush.verticalGradient(
-                    colors = listOf(PrimaryLight.copy(alpha = 0.35f), PrimaryLight.copy(alpha = 0.02f))
+            baselineValue?.takeIf { it.isFinite() && it in minVal..maxVal }?.let { baseline ->
+                val y = h - (((baseline - minVal) / valRange) * h).toFloat()
+                drawLine(
+                    color = HealthSuccess.copy(alpha = 0.7f),
+                    start = Offset(0f, y),
+                    end = Offset(w, y),
+                    strokeWidth = 1.5.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(7.dp.toPx(), 5.dp.toPx()))
                 )
+            }
+
+            val pixelsPerDay = w / days
+            val barWidth = (pixelsPerDay * 0.62f).coerceAtLeast(2.dp.toPx()).coerceAtMost(22.dp.toPx())
+            validPoints.sortedBy { it.first }.forEach { (timestamp, value) ->
+                val date = java.time.Instant.ofEpochMilli(timestamp).atZone(zone).toLocalDate()
+                val dayIndex = ChronoUnit.DAYS.between(firstDate, date)
+                    .toFloat().coerceIn(0f, (days - 1).toFloat())
+                val centerX = pixelsPerDay * (dayIndex + 0.5f)
+                val barHeight = (((value - minVal) / valRange) * h).toFloat().coerceAtLeast(2.dp.toPx())
+                drawRoundRect(
+                    brush = Brush.verticalGradient(
+                        listOf(PrimaryLight.copy(alpha = 0.55f), PrimaryTerracotta)
+                    ),
+                    topLeft = Offset(centerX - barWidth / 2f, h - barHeight),
+                    size = Size(barWidth, barHeight),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(5.dp.toPx(), 5.dp.toPx())
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                if (days == 1) "Today" else firstDate.format(dateFormatter),
+                style = MaterialTheme.typography.labelSmall,
+                color = TextTertiary
             )
-            drawPath(
-                path = path,
-                color = PrimaryTerracotta,
-                style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
-            )
+            Text("$days day${if (days == 1) "" else "s"} · $unit", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+            Text("Today", style = MaterialTheme.typography.labelSmall, color = TextTertiary)
         }
     }
 }

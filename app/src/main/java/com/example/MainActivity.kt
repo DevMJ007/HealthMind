@@ -1,7 +1,5 @@
 package com.example
 
-import android.Manifest
-import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -9,7 +7,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -81,23 +78,6 @@ fun HealthMindApp(
     val activeSession by viewModel.sosManager.currentSession.collectAsState()
     val sosAlertDeliveryStatus by viewModel.sosManager.alertDeliveryStatus.collectAsState()
     val context = LocalContext.current
-    var pendingSosAction by remember { mutableStateOf<(() -> Unit)?>(null) }
-    val smsPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) {
-        val action = pendingSosAction
-        pendingSosAction = null
-        action?.invoke()
-    }
-    val requestSmsPermissionThen: (() -> Unit) -> Unit = { action ->
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED) {
-            action()
-        } else {
-            pendingSosAction = action
-            smsPermissionLauncher.launch(Manifest.permission.SEND_SMS)
-        }
-    }
-
     var isSplashShowing by remember { mutableStateOf(true) }
     var currentScreen by remember { mutableStateOf(AppScreen.HOME) }
     var activeCategoryDetail by remember { mutableStateOf<String?>(null) }
@@ -259,7 +239,7 @@ fun HealthMindApp(
                         onSosRequested = {
                             val userName = (authState as? AuthState.Authenticated)?.user?.displayName ?: "User"
                             val start = { viewModel.sosManager.startCountdown(uiState.contacts, userName) }
-                            if (uiState.contacts.isEmpty()) start() else requestSmsPermissionThen(start)
+                            start()
                         }
                     )
                     else -> activeCategoryDetail = null
@@ -279,7 +259,7 @@ fun HealthMindApp(
                         onConnectHealthData = { viewModel.setHealthConnectSetupOpen(true) },
                         onSosRequested = { contacts, userName ->
                             val start = { viewModel.sosManager.startCountdown(contacts, userName) }
-                            if (contacts.isEmpty()) start() else requestSmsPermissionThen(start)
+                            start()
                         }
                     )
                     AppScreen.INSIGHTS -> InsightsScreen(
@@ -287,7 +267,7 @@ fun HealthMindApp(
                         onSosRequested = {
                             val userName = (authState as? AuthState.Authenticated)?.user?.displayName ?: "User"
                             val start = { viewModel.sosManager.startCountdown(uiState.contacts, userName) }
-                            if (uiState.contacts.isEmpty()) start() else requestSmsPermissionThen(start)
+                            start()
                         }
                     )
                     AppScreen.AI -> AiIntelligenceScreen(
@@ -296,8 +276,7 @@ fun HealthMindApp(
                     )
                     AppScreen.SOS -> EmergencySosScreen(
                         viewModel = viewModel,
-                        onBack = { currentScreen = AppScreen.HOME },
-                        onRequestSmsPermission = requestSmsPermissionThen
+                        onBack = { currentScreen = AppScreen.HOME }
                     )
                     AppScreen.PROFILE -> ProfileScreen(
                         viewModel = viewModel,

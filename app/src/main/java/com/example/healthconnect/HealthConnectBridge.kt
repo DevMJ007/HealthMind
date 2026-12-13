@@ -209,6 +209,14 @@ class HealthConnectBridge(private val context: Context) {
         required - client.permissionController.getGrantedPermissions()
     }
 
+    suspend fun hasHealthHistoryPermission(): Boolean = withContext(Dispatchers.IO) {
+        val client = healthConnectClient ?: return@withContext false
+        runCatching {
+            HealthPermission.PERMISSION_READ_HEALTH_DATA_HISTORY in
+                client.permissionController.getGrantedPermissions()
+        }.getOrDefault(false)
+    }
+
     fun categoriesFromGrantedPermissions(granted: Set<String>): Set<HealthMetricType> {
         val mapped = mutableSetOf<HealthMetricType>()
         for (type in DEFAULT_SYNC_CATEGORIES) {
@@ -314,11 +322,9 @@ class HealthConnectBridge(private val context: Context) {
             val today = LocalDate.now(zone)
             val historyGranted = HealthPermission.PERMISSION_READ_HEALTH_DATA_HISTORY in
                 client.permissionController.getGrantedPermissions()
-            val startDate = if (historyGranted) {
-                today.withDayOfMonth(1).minusDays(1)
-            } else {
-                today.minusDays(29)
-            }
+            // Keep the chart ranges honest: without explicit history access Health Connect
+            // exposes only the recent 30 days; with it, sync a full rolling year.
+            val startDate = today.minusDays(if (historyGranted) 364L else 29L)
             val startTime = startDate.atStartOfDay(zone).toInstant()
             val timeFilter = TimeRangeFilter.between(startTime, endTime)
 

@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.ZoneId
+import java.time.LocalDate
 import java.time.ZonedDateTime
 import java.time.temporal.ChronoUnit
 import java.text.SimpleDateFormat
@@ -354,20 +355,52 @@ class HealthRepository(private val context: Context) {
     }
 
     suspend fun getHistoricalDataForChart(metricType: HealthMetricType, days: Int): List<Pair<Long, Double>> = withContext(Dispatchers.IO) {
-        val since = System.currentTimeMillis() - (days.toLong() * 24 * 3600 * 1000L)
-        val entities = recordDao.getRecordsForTypeSince(metricType.name, since, currentUserId())
-        entities.map { it.timestamp to it.value }
+        val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone)
+        val dayCount = days.coerceIn(1, 365)
+        val firstDate = today.minusDays((dayCount - 1).toLong())
+        val start = firstDate.atStartOfDay(zone).toInstant()
+        val entities = recordDao.getRecordsForTypeSince(
+            metricType.name,
+            start.toEpochMilli(),
+            currentUserId()
+        )
+        val records = entities.asSequence()
+            .map { it.toDomain() }
+            .filter { it.value.isFinite() && it.value >= 0.0 }
+            .filter { it.source != DataSource.DOCUMENT_EXTRACTION }
+            .filter {
+                val date = java.time.Instant.ofEpochMilli(it.timestamp).atZone(zone).toLocalDate()
+                !date.isBefore(firstDate) && !date.isAfter(today)
+            }
+            .toList()
+
+        val dailyValues = if (metricType == HealthMetricType.STEPS) {
+            dailyStepTotalsByDate(records, zone).mapValues { it.value.toDouble() }
+        } else {
+            records.groupBy { java.time.Instant.ofEpochMilli(it.timestamp).atZone(zone).toLocalDate() }
+                .mapValues { (_, sameDay) ->
+                    when (metricType) {
+                        HealthMetricType.SLEEP,
+                        HealthMetricType.CALORIES,
+                        HealthMetricType.HYDRATION -> sameDay.sumOf { it.value }
+                        else -> sameDay.map { it.value }.average()
+                    }
+                }
+        }
+
+        dailyValues.entries.sortedBy { it.key }.map { (date, value) ->
+            date.atStartOfDay(zone).toInstant().toEpochMilli() to value
+        }
     }
 
     // "What Changed?" 7-day comparative analysis
     suspend fun getWhatChangedMetrics(): List<MetricTrend> = withContext(Dispatchers.IO) {
-        val now = System.currentTimeMillis()
-        val sevenDaysAgo = now - 7L * 24 * 3600 * 1000L
-        val fourteenDaysAgo = now - 14L * 24 * 3600 * 1000L
         val zone = ZoneId.systemDefault()
         val today = java.time.LocalDate.now(zone)
         val currentWeekStart = today.minusDays(6)
         val previousWeekStart = today.minusDays(13)
+        val queryStart = previousWeekStart.atStartOfDay(zone).toInstant().toEpochMilli()
 
         val keyMetrics = listOf(
             HealthMetricType.STEPS,
@@ -377,21 +410,25 @@ class HealthRepository(private val context: Context) {
         )
 
         keyMetrics.mapNotNull { type ->
-            val allPast14 = recordDao.getRecordsForTypeSince(type.name, fourteenDaysAgo, currentUserId())
+            val allPast14 = recordDao.getRecordsForTypeSince(type.name, queryStart, currentUserId())
             if (allPast14.isEmpty()) {
                 return@mapNotNull null
             }
-            val (thisWeek, lastWeek) = if (type == HealthMetricType.STEPS) {
-                val dailyTotals = dailyStepTotalsByDate(allPast14.map { it.toDomain() }, zone)
-                dailyTotals.filterKeys { !it.isBefore(currentWeekStart) }.values.map { it.toDouble() } to
-                    dailyTotals.filterKeys { !it.isBefore(previousWeekStart) && it.isBefore(currentWeekStart) }.values.map { it.toDouble() }
+            val validRecords = allPast14.map { it.toDomain() }
+                .filter { it.value.isFinite() && it.value >= 0.0 && it.source != DataSource.DOCUMENT_EXTRACTION }
+            val dailyValues = if (type == HealthMetricType.STEPS) {
+                dailyStepTotalsByDate(validRecords, zone).mapValues { it.value.toDouble() }
             } else {
-                allPast14.filter { it.value.isFinite() && it.value >= 0.0 }
-                    .let { valid ->
-                        valid.filter { it.timestamp >= sevenDaysAgo }.map { it.value } to
-                            valid.filter { it.timestamp < sevenDaysAgo && it.timestamp >= fourteenDaysAgo }.map { it.value }
-                    }
+                validRecords.groupBy { java.time.Instant.ofEpochMilli(it.timestamp).atZone(zone).toLocalDate() }
+                    .mapValues { (_, dayRecords) -> dayRecords.map { it.value }.average() }
             }
+            val (thisWeek, lastWeek) = dailyValues.entries
+                .partition { !it.key.isBefore(currentWeekStart) && !it.key.isAfter(today) }
+                .let { (current, previous) ->
+                    current.map { it.value } to previous
+                        .filter { !it.key.isBefore(previousWeekStart) && it.key.isBefore(currentWeekStart) }
+                        .map { it.value }
+                }
 
             if (thisWeek.size < 3 || lastWeek.size < 3) {
                 return@mapNotNull null

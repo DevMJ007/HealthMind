@@ -5,8 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -28,10 +28,13 @@ import com.example.healthconnect.HealthConnectConnectionState
 import com.example.ui.HealthMindViewModel
 import com.example.ui.components.*
 import com.example.ui.theme.*
-import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.*
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HealthScreen(
     viewModel: HealthMindViewModel,
@@ -39,8 +42,6 @@ fun HealthScreen(
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsState()
-    val scope = rememberCoroutineScope()
-
     var activeMetric by remember {
         mutableStateOf(uiState.selectedMetricForDetail ?: HealthMetricType.STEPS)
     }
@@ -54,16 +55,57 @@ fun HealthScreen(
 
     var selectedTimeframeDays by remember { mutableStateOf(7) }
     var chartPoints by remember { mutableStateOf<List<Pair<Long, Double>>>(emptyList()) }
+    var hasHealthHistoryAccess by remember { mutableStateOf(false) }
+    val syncState = uiState.syncState
+    val localZone = remember { ZoneId.systemDefault() }
+    val today = LocalDate.now(localZone)
 
     LaunchedEffect(activeMetric, selectedTimeframeDays, uiState.records) {
         chartPoints = viewModel.repository.getHistoricalDataForChart(activeMetric, selectedTimeframeDays)
     }
+    LaunchedEffect(viewModel, syncState.lastSyncTime, syncState.status) {
+        hasHealthHistoryAccess = viewModel.healthConnectBridge.hasHealthHistoryPermission()
+    }
 
     val baseline = uiState.baselines[activeMetric]
     val recordsForActive = remember(uiState.records, activeMetric) {
-        uiState.records.filter { it.type == activeMetric }
+        uiState.records.filter {
+            it.type == activeMetric &&
+                it.source != DataSource.DOCUMENT_EXTRACTION &&
+                it.value.isFinite() && it.value >= 0.0
+        }
     }
-    val latestRecord = recordsForActive.firstOrNull()
+    val dailyMetricValues = remember(recordsForActive, activeMetric, localZone) {
+        if (activeMetric == HealthMetricType.STEPS) {
+            dailyStepTotalsByDate(recordsForActive, localZone).mapValues { it.value.toDouble() }
+        } else {
+            recordsForActive.groupBy {
+                Instant.ofEpochMilli(it.timestamp).atZone(localZone).toLocalDate()
+            }.mapValues { (_, sameDay) ->
+                when (activeMetric) {
+                    HealthMetricType.SLEEP,
+                    HealthMetricType.CALORIES,
+                    HealthMetricType.HYDRATION -> sameDay.sumOf { it.value }
+                    else -> sameDay.map { it.value }.average()
+                }
+            }
+        }
+    }
+    val latestDataEntry = dailyMetricValues.entries.maxByOrNull { it.key }
+    val latestRecord = recordsForActive.maxByOrNull { it.timestamp }
+    val dailyValue = dailyMetricValues[today]
+    val weeklyAverage = dailyMetricValues.filterKeys {
+        !it.isBefore(today.minusDays(6)) && !it.isAfter(today)
+    }.values.takeIf { it.isNotEmpty() }?.average()
+    val monthlyAverage = dailyMetricValues.filterKeys {
+        !it.isBefore(today.minusDays(29)) && !it.isAfter(today)
+    }.values.takeIf { it.isNotEmpty() }?.average()
+    val establishedBaseline = baseline?.takeIf { it.sampleCount >= 3 }
+
+    fun formatMetricValue(value: Double?): String = value?.let {
+        if (it % 1.0 == 0.0) String.format(Locale.US, "%,.0f", it)
+        else String.format(Locale.US, "%.1f", it)
+    } ?: "—"
 
     Box(modifier = modifier.fillMaxSize().background(WarmBackground)) {
         LazyColumn(
@@ -79,7 +121,7 @@ fun HealthScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                         Text(
                             text = "Health Metrics",
                             style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
@@ -88,7 +130,8 @@ fun HealthScreen(
                         Text(
                             text = "Longitudinal biometrics & personal baseline analytics",
                             style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
+                            color = TextSecondary,
+                            maxLines = 2
                         )
                     }
 
@@ -107,18 +150,19 @@ fun HealthScreen(
                 }
             }
 
-            // Smartwatch Connection (Ambrane Wise Spirit via Da Fit & Health Connect)
+            // Health Connect status and sync action
             item {
                 SmartwatchConnectionCard(viewModel = viewModel)
             }
 
-            // Metric Selector Horizontal Chips
+            // Wrap metric choices on narrow devices instead of clipping the last chips.
             item {
-                LazyRow(
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    items(HealthMetricType.values()) { type ->
+                    HealthMetricType.values().forEach { type ->
                         FilterChip(
                             selected = activeMetric == type,
                             onClick = { activeMetric = type },
@@ -152,17 +196,23 @@ fun HealthScreen(
                                     style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                                     color = TextPrimary
                                 )
-                                if (latestRecord != null) {
-                                    val timeFmt = SimpleDateFormat("MMM d, h:mm a", Locale.US)
+                                if (latestDataEntry != null) {
+                                    val dateFmt = java.time.format.DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())
                                     Text(
-                                        text = "Last synced: ${timeFmt.format(Date(latestRecord.timestamp))}",
+                                        text = "Latest data · ${latestDataEntry.key.format(dateFmt)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextSecondary
+                                    )
+                                } else {
+                                    Text(
+                                        text = "No dated readings in this history",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = TextSecondary
                                     )
                                 }
                             }
-                            if (baseline != null) {
-                                StatusBadge(status = baseline.status)
+                            if (establishedBaseline != null) {
+                                StatusBadge(status = establishedBaseline.status)
                             }
                         }
 
@@ -170,13 +220,11 @@ fun HealthScreen(
 
                         // Current Value Big Text
                         Row(verticalAlignment = Alignment.Bottom) {
-                            val currValStr = if (latestRecord != null) {
+                            val currValStr = if (latestRecord != null && latestDataEntry != null) {
                                 if (activeMetric.hasSecondaryValue && latestRecord.secondaryValue != null) {
                                     "${latestRecord.value.toInt()}/${latestRecord.secondaryValue.toInt()}"
-                                } else if (latestRecord.value % 1.0 == 0.0) {
-                                    latestRecord.value.toInt().toString()
                                 } else {
-                                    String.format(Locale.US, "%.1f", latestRecord.value)
+                                    formatMetricValue(latestDataEntry.value)
                                 }
                             } else {
                                 "--"
@@ -197,7 +245,7 @@ fun HealthScreen(
 
                             Spacer(modifier = Modifier.weight(1f))
 
-                            if (latestRecord != null) {
+                            if (latestRecord != null && latestDataEntry != null) {
                                 DataSourceBadge(source = latestRecord.source)
                             }
                         }
@@ -239,8 +287,30 @@ fun HealthScreen(
                         InteractiveTrendChart(
                             points = chartPoints,
                             baselineValue = baseline?.averageValue,
-                            unit = activeMetric.unit
+                            unit = activeMetric.unit,
+                            windowDays = selectedTimeframeDays
                         )
+
+                        if (selectedTimeframeDays > 30 && !hasHealthHistoryAccess) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Surface(
+                                color = WarmSurfaceVariant,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Text(
+                                        "Health Connect shares only recent records until you grant optional history access.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextSecondary
+                                    )
+                                    TextButton(
+                                        onClick = { viewModel.setHealthConnectSetupOpen(true) },
+                                        contentPadding = PaddingValues(0.dp)
+                                    ) { Text("Enable history access") }
+                                }
+                            }
+                        }
 
                         Spacer(modifier = Modifier.height(12.dp))
 
@@ -296,17 +366,14 @@ fun HealthScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    val dailyAvg = recordsForActive.take(3).map { it.value }.takeIf { it.isNotEmpty() }?.average() ?: activeMetric.standardBaseline
-                    val weeklyAvg = recordsForActive.take(7).map { it.value }.takeIf { it.isNotEmpty() }?.average() ?: activeMetric.standardBaseline
-
                     StatSummaryCard(
-                        title = "Daily Avg",
-                        valueStr = "${String.format(Locale.US, "%.1f", dailyAvg)} ${activeMetric.unit}",
+                        title = "Today",
+                        valueStr = "${formatMetricValue(dailyValue)} ${activeMetric.unit}",
                         modifier = Modifier.weight(1f)
                     )
                     StatSummaryCard(
-                        title = "Weekly Avg",
-                        valueStr = "${String.format(Locale.US, "%.1f", weeklyAvg)} ${activeMetric.unit}",
+                        title = "7-day average",
+                        valueStr = "${formatMetricValue(weeklyAverage)} ${activeMetric.unit}",
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -317,20 +384,26 @@ fun HealthScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    val monthlyAvg = recordsForActive.map { it.value }.takeIf { it.isNotEmpty() }?.average() ?: activeMetric.standardBaseline
-                    val baselineVal = baseline?.averageValue ?: activeMetric.standardBaseline
-
                     StatSummaryCard(
-                        title = "Monthly Avg",
-                        valueStr = "${String.format(Locale.US, "%.1f", monthlyAvg)} ${activeMetric.unit}",
+                        title = "30-day average",
+                        valueStr = "${formatMetricValue(monthlyAverage)} ${activeMetric.unit}",
                         modifier = Modifier.weight(1f)
                     )
                     StatSummaryCard(
                         title = "Personal Baseline",
-                        valueStr = "${String.format(Locale.US, "%.1f", baselineVal)} ${activeMetric.unit}",
+                        valueStr = "${formatMetricValue(establishedBaseline?.averageValue)} ${activeMetric.unit}",
                         modifier = Modifier.weight(1f)
                     )
                 }
+            }
+
+            item {
+                Text(
+                    "Averages use days with recorded readings.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextTertiary,
+                    modifier = Modifier.padding(start = 2.dp)
+                )
             }
         }
 
@@ -365,8 +438,9 @@ private fun StatSummaryCard(
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = valueStr,
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                color = TextPrimary
+                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
+                color = TextPrimary,
+                maxLines = 2
             )
         }
     }
@@ -377,6 +451,14 @@ fun SmartwatchConnectionCard(
     viewModel: HealthMindViewModel
 ) {
     val connectionState by viewModel.healthConnectBridge.connectionState.collectAsState()
+    val uiState by viewModel.uiState.collectAsState()
+    val isSyncing = uiState.syncState.status == com.example.data.repository.HealthConnectSyncStatus.SYNCING
+    val availableMetrics = HealthMetricType.values()
+        .filter { it in uiState.syncState.grantedCategories }
+        .joinToString(" · ") { it.displayName }
+    val lastSyncLabel = uiState.syncState.lastSyncTime?.let {
+        "Last successful sync · ${SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(it))}"
+    } ?: "No successful sync yet"
 
     Card(
         colors = CardDefaults.cardColors(containerColor = WarmSurface),
@@ -407,33 +489,16 @@ fun SmartwatchConnectionCard(
                     Spacer(modifier = Modifier.width(12.dp))
                     Column {
                         Text(
-                            text = "Ambrane Wise Spirit",
+                            text = "Health Connect",
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                             color = TextPrimary
                         )
                         Text(
-                            text = "Connected via Da Fit & Health Connect",
+                            text = "Reads data shared by your wearable and health apps",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
                     }
-                }
-                Badge(
-                    containerColor = when (connectionState) {
-                        HealthConnectConnectionState.CONNECTED -> Color(0xFF4CAF50)
-                        HealthConnectConnectionState.CONNECTING -> Color(0xFFFFC107)
-                        else -> Color(0xFFE57373)
-                    }
-                ) {
-                    Text(
-                        text = when (connectionState) {
-                            HealthConnectConnectionState.CONNECTED -> "Connected"
-                            HealthConnectConnectionState.CONNECTING -> "Syncing"
-                            else -> "Disconnected"
-                        },
-                        color = Color.White,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
                 }
             }
 
@@ -441,30 +506,72 @@ fun SmartwatchConnectionCard(
             HorizontalDivider(color = WarmBorder)
             Spacer(modifier = Modifier.height(12.dp))
 
-            Row(
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                val statusLabel = when (connectionState) {
+                    HealthConnectConnectionState.CONNECTED -> "Connected"
+                    HealthConnectConnectionState.CONNECTING -> "Connecting"
+                    HealthConnectConnectionState.PERMISSIONS_DENIED -> "Permission needed"
+                    else -> "Not connected"
+                }
+                val statusColor = when (connectionState) {
+                    HealthConnectConnectionState.CONNECTED -> HealthSuccess
+                    HealthConnectConnectionState.CONNECTING -> HealthWarning
+                    else -> HealthDanger
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(statusColor)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(statusLabel, style = MaterialTheme.typography.labelLarge, color = TextPrimary)
+                }
+                Text(
+                    lastSyncLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary,
+                    modifier = Modifier.padding(start = 17.dp),
+                    maxLines = 1
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            Text("Available health data", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+            Text(
+                text = availableMetrics.ifBlank { "Choose data categories when you connect Health Connect." },
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                color = TextPrimary
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Button(
+                onClick = { viewModel.syncHealthConnectNow() },
+                enabled = !isSyncing,
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                colors = ButtonDefaults.buttonColors(containerColor = PrimaryTerracotta)
             ) {
-                Column {
-                    Text(
-                        text = "Available Metrics",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = TextSecondary
+                if (isSyncing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = WarmSurface
                     )
-                    Text(
-                        text = "Steps, Heart Rate, Sleep, Calories, Distance",
-                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                        color = TextPrimary
-                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                } else {
+                    Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
                 }
-                TextButton(
-                    onClick = { viewModel.syncHealthConnectNow() }
-                ) {
-                    Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Sync Now")
-                }
+                Text(if (isSyncing) "Syncing health data…" else "Sync health data")
+            }
+            if (uiState.syncState.status == com.example.data.repository.HealthConnectSyncStatus.SYNC_ERROR ||
+                uiState.syncState.status == com.example.data.repository.HealthConnectSyncStatus.PERMISSION_REQUIRED
+            ) {
+                Text(
+                    uiState.syncState.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
             }
         }
     }

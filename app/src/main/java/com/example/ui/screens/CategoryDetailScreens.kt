@@ -65,7 +65,8 @@ fun ActivityDetailScreen(
     val storedStepTotalsByDay = dailyStepTotalsByDate(stepRecords, range.zone)
     val stepsByDay = storedStepTotalsByDay.toMutableMap()
     if (dailyStepTotal > 0L) stepsByDay[range.currentDate] = dailyStepTotal
-    val chartDates = (0 until range.periodDays.toInt()).map { range.startDate.plusDays(it.toLong()) }
+    // Show elapsed local dates only; future days are not zero-activity days.
+    val chartDates = (0 until range.elapsedDays.toInt()).map { range.startDate.plusDays(it.toLong()) }
     // Use the same live total as the dashboard for today. The persisted aggregate can
     // lag Health Connect until the next full sync, so prefer the live query when present.
     val stepsValue = if (selectedPeriod == HealthPeriod.DAY && dailyStepTotal > 0L) {
@@ -74,7 +75,7 @@ fun ActivityDetailScreen(
         chartDates.sumOf { stepsByDay[it] ?: 0L }
     }
     val hasStepData = stepsValue > 0L
-    val goalForTab = (goals.dailySteps.toLong().coerceAtLeast(1L) * range.periodDays).coerceAtLeast(1L)
+    val goalForTab = (goals.dailySteps.toLong().coerceAtLeast(1L) * range.elapsedDays).coerceAtLeast(1L)
     val progressFraction = (stepsValue.toFloat() / goalForTab.toFloat()).coerceIn(0f, 1f)
     val latestCalories = uiState.records
         .filter { it.type == HealthMetricType.CALORIES && range.contains(it.timestamp) && it.value.isFinite() }
@@ -180,8 +181,8 @@ fun ActivityDetailScreen(
                             primaryText = "%,d".format(stepsValue),
                             secondaryText = when (selectedTab) {
                                 0 -> "Today's Steps"
-                                1 -> "Weekly Total"
-                                2 -> "Monthly Total"
+                                1 -> "Week to Date"
+                                2 -> "Month to Date"
                                 else -> "Steps"
                             },
                             subText = formatGoalProgressLabel(progressFraction, goalForTab),

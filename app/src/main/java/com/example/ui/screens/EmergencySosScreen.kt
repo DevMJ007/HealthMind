@@ -36,7 +36,6 @@ import java.util.Locale
 fun EmergencySosScreen(
     viewModel: HealthMindViewModel,
     onBack: () -> Unit,
-    onRequestSmsPermission: (() -> Unit) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -103,8 +102,7 @@ fun EmergencySosScreen(
                 accuracyMeters = locationHistory.lastOrNull()?.accuracy,
                 onSendSos = { selectedContacts ->
                     val userName = (viewModel.authManager.authState.value as? AuthState.Authenticated)?.user?.displayName ?: "User"
-                    val activate = { viewModel.sosManager.activateSos(selectedContacts, userName) }
-                    if (selectedContacts.isEmpty()) activate() else onRequestSmsPermission(activate)
+                    viewModel.sosManager.activateSos(selectedContacts, userName)
                 }
             )
         }
@@ -348,7 +346,7 @@ private fun SosReadyView(
             Icon(Icons.Default.Info, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(16.dp))
             Spacer(modifier = Modifier.width(6.dp))
             Text(
-                "With SMS permission, the alert is sent to selected contacts. Otherwise Messages opens so you can send it.",
+                "Your messaging app opens with the SOS and map location ready. Tap Send to alert your selected contacts.",
                 style = MaterialTheme.typography.labelSmall,
                 color = TextSecondary
             )

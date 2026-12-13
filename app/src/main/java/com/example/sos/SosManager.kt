@@ -1,12 +1,8 @@
 package com.example.sos
 
-import android.app.Activity
-import android.app.PendingIntent
 import android.annotation.SuppressLint
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.location.Location
 import android.net.ConnectivityManager
@@ -15,7 +11,6 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.os.Looper
 import android.provider.Settings
-import android.telephony.SmsManager
 import androidx.core.content.ContextCompat
 import com.google.android.gms.tasks.CancellationTokenSource
 import com.example.data.local.SosHistoryEntity
@@ -39,8 +34,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.*
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
 
 enum class SosActivationState {
     IDLE,
@@ -76,25 +69,6 @@ class SosManager(
     private val _alertDeliveryStatus = MutableStateFlow<String?>(null)
     val alertDeliveryStatus: StateFlow<String?> = _alertDeliveryStatus.asStateFlow()
 
-    private data class SmsBatch(
-        val expectedParts: Int,
-        val contactNamesByPhone: Map<String, String>,
-        val message: String,
-        var completedParts: Int = 0,
-        val failedPhones: MutableSet<String> = mutableSetOf()
-    )
-
-    private val smsSentAction = "${context.packageName}.SOS_SMS_SENT"
-    private val nextSmsRequestCode = AtomicInteger(10_000)
-    private val pendingSmsBatches = ConcurrentHashMap<String, SmsBatch>()
-    private val smsSentReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            val sessionId = intent?.getStringExtra(EXTRA_SMS_SESSION_ID) ?: return
-            val phone = intent.getStringExtra(EXTRA_SMS_PHONE) ?: return
-            recordSmsPartResult(sessionId, phone, resultCode == Activity.RESULT_OK)
-        }
-    }
-
     private var countdownJob: Job? = null
     private var locationCallback: LocationCallback? = null
 
@@ -108,12 +82,6 @@ class SosManager(
 
     init {
         activeInstance = this
-        ContextCompat.registerReceiver(
-            context.applicationContext,
-            smsSentReceiver,
-            IntentFilter(smsSentAction),
-            ContextCompat.RECEIVER_NOT_EXPORTED
-        )
         requestSingleLocationUpdate()
     }
 
@@ -349,19 +317,8 @@ class SosManager(
             return
         }
 
-        if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
-            _alertDeliveryStatus.value = "Messages is open with the alert ready. Tap Send; HealthMind has not sent it yet."
-            openSosMessageComposer(recipients.map { it.first }, alertMessage)
-            return
-        }
-
-        if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY_MESSAGING)) {
-            _alertDeliveryStatus.value = "This device can’t send SMS. Messages is open so you can send the alert manually."
-            openSosMessageComposer(recipients.map { it.first }, alertMessage)
-            return
-        }
-
-        sendEmergencySms(recipients, alertMessage, _currentSession.value?.sessionId ?: return)
+        _alertDeliveryStatus.value = "Your messaging app is opening with the SOS and location ready. Tap Send to alert your contacts."
+        openSosMessageComposer(recipients.map { it.first }, alertMessage)
     }
 
     private fun normalizeEmergencyPhone(value: String): String? {
@@ -380,91 +337,6 @@ class SosManager(
         if (lastPreparedAlertRecipients.isEmpty()) return
         _alertDeliveryStatus.value = "Messages is open with the alert ready. Tap Send to retry."
         openSosMessageComposer(lastPreparedAlertRecipients, message)
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun sendEmergencySms(
-        recipients: List<Pair<String, String>>,
-        message: String,
-        sessionId: String
-    ) {
-        val smsManager = runCatching {
-            context.getSystemService(SmsManager::class.java) ?: SmsManager.getDefault()
-        }.getOrElse {
-            _alertDeliveryStatus.value = "Couldn’t access the SMS service. Opening Messages to send the alert."
-            openSosMessageComposer(recipients.map { it.first }, message)
-            return
-        }
-
-        val recipientParts = recipients.mapNotNull { (phone, name) ->
-            runCatching { Triple(phone, name, smsManager.divideMessage(message)) }.getOrNull()
-        }
-        if (recipientParts.isEmpty()) {
-            _alertDeliveryStatus.value = "Couldn’t prepare the SMS. Opening Messages to send the alert."
-            openSosMessageComposer(recipients.map { it.first }, message)
-            return
-        }
-
-        val expectedParts = recipientParts.sumOf { it.third.size }
-        val batch = SmsBatch(
-            expectedParts = expectedParts,
-            contactNamesByPhone = recipientParts.associate { it.first to it.second },
-            message = message
-        )
-        pendingSmsBatches[sessionId] = batch
-        _alertDeliveryStatus.value = "Sending SOS SMS to ${recipientParts.size} saved contact(s)…"
-
-        val pendingIntentFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        recipientParts.forEach { (phone, _, parts) ->
-            val sentIntents = ArrayList<PendingIntent>(parts.size)
-            parts.forEach {
-                val sentIntent = Intent(smsSentAction)
-                    .setPackage(context.packageName)
-                    .putExtra(EXTRA_SMS_SESSION_ID, sessionId)
-                    .putExtra(EXTRA_SMS_PHONE, phone)
-                sentIntents += PendingIntent.getBroadcast(
-                    context.applicationContext,
-                    nextSmsRequestCode.incrementAndGet(),
-                    sentIntent,
-                    pendingIntentFlags
-                )
-            }
-
-            try {
-                smsManager.sendMultipartTextMessage(phone, null, parts, sentIntents, null)
-            } catch (_: Exception) {
-                repeat(parts.size) { recordSmsPartResult(sessionId, phone, success = false) }
-            }
-        }
-
-        scope.launch {
-            delay(45_000L)
-            if (pendingSmsBatches.remove(sessionId) == null) return@launch
-            _alertDeliveryStatus.value = "Android did not confirm SMS submission. Check Messages before retrying to avoid a duplicate alert."
-        }
-    }
-
-    private fun recordSmsPartResult(sessionId: String, phone: String, success: Boolean) {
-        val batch = pendingSmsBatches[sessionId] ?: return
-        var completed = false
-        var failedPhones = emptyList<String>()
-        synchronized(batch) {
-            batch.completedParts++
-            if (!success) batch.failedPhones += phone
-            completed = batch.completedParts >= batch.expectedParts
-            if (completed) failedPhones = batch.failedPhones.toList()
-        }
-        if (!completed) return
-
-        pendingSmsBatches.remove(sessionId)
-        if (failedPhones.isEmpty()) {
-            _alertDeliveryStatus.value = "SMS accepted by Android for ${batch.contactNamesByPhone.size} contact(s). Carrier delivery is not confirmed."
-        } else {
-            val failedNames = failedPhones.mapNotNull(batch.contactNamesByPhone::get)
-            val failedLabel = failedNames.takeIf { it.isNotEmpty() }?.joinToString() ?: "a contact"
-            _alertDeliveryStatus.value = "SMS could not be submitted for $failedLabel. Opening Messages so you can retry."
-            openSosMessageComposer(failedPhones, batch.message)
-        }
     }
 
     private fun openSosShareSheet(alertMessage: String) {
@@ -491,7 +363,10 @@ class SosManager(
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         runCatching { context.startActivity(smsIntent) }
-            .onFailure { openSosShareSheet(alertMessage) }
+            .onFailure {
+                _alertDeliveryStatus.value = "No messaging app could open. Use Share to send the SOS and location manually."
+                openSosShareSheet(alertMessage)
+            }
     }
 
     @SuppressLint("MissingPermission")
@@ -602,9 +477,6 @@ class SosManager(
     }
 
     companion object {
-        private const val EXTRA_SMS_SESSION_ID = "sos_sms_session_id"
-        private const val EXTRA_SMS_PHONE = "sos_sms_phone"
-
         private var activeInstance: SosManager? = null
 
         fun updateLiveLocationFromService(
