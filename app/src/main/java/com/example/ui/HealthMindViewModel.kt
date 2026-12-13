@@ -35,6 +35,7 @@ import com.example.sos.SosActivationState
 import com.example.sos.SosManager
 import com.example.ui.theme.AppThemeMode
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -91,6 +92,7 @@ data class UiState(
     val chatMessages: List<ChatMessage> = emptyList(),
     val chatSessions: List<ChatSessionSummary> = emptyList(),
     val activeChatSessionId: String = "",
+    val chatSyncError: String? = null,
     val isChatLoading: Boolean = false,
     val generatedReport: HealthReport? = null,
     val selectedMetricForDetail: HealthMetricType? = null,
@@ -126,6 +128,10 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
     private var pendingChatSyncJob: Job? = null
     private var activeChatSessionId = UUID.randomUUID().toString()
     private var loadedChatUserId: String? = null
+    private val chatSubmissionLock = Any()
+    private var lastChatSubmissionText: String = ""
+    private var lastChatSubmissionSession: String = ""
+    private var lastChatSubmissionTime: Long = 0L
 
     // ---- Global preferences (persisted in DataStore) ----
     val themeMode: StateFlow<AppThemeMode> = settingsRepository.themeMode
@@ -397,7 +403,7 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 firestoreSyncManager.getChatMessages(userId, it)
             }.orEmpty()
             val localMessages = selectedSessionId?.let { repository.getLocalChatMessages(userId, it) }.orEmpty()
-            val messages = (remoteMessages + localMessages).distinctBy { it.id }.sortedBy { it.timestamp }
+            val messages = deduplicateChatMessages(remoteMessages + localMessages)
             if (selectedSessionId != null) activeChatSessionId = selectedSessionId
             val pendingSessions = pending.groupBy { it.first }.map { (sessionId, entries) ->
                 val title = sessions.firstOrNull { it.id == sessionId }?.title
@@ -459,7 +465,7 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
             runCatching {
                 val remote = firestoreSyncManager.getChatMessages(userId, sessionId)
                 val local = repository.getLocalChatMessages(userId, sessionId)
-                (remote + local).distinctBy { it.id }.sortedBy { it.timestamp }
+                deduplicateChatMessages(remote + local)
             }
                 .onSuccess { messages ->
                     activeChatSessionId = sessionId
@@ -717,14 +723,29 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
 
     // AI Chat
     fun sendChatMessage(query: String) {
-        if (query.isBlank() || _uiState.value.isChatLoading) return
-        val userMsg = ChatMessage(
-            sender = MessageSender.USER,
-            text = query,
-            syncStatus = if (activeUserId.value.isBlank()) ChatSyncStatus.SYNCED else ChatSyncStatus.PENDING
-        )
-        _uiState.update { it.copy(chatMessages = it.chatMessages + userMsg, isChatLoading = true) }
-        requestAiAnswer(query, activeChatSessionId, userMsg)
+        val cleanQuery = query.trim()
+        if (cleanQuery.isBlank()) return
+        synchronized(chatSubmissionLock) {
+            if (_uiState.value.isChatLoading) return
+            val sessionId = activeChatSessionId
+            val now = System.currentTimeMillis()
+            val fingerprint = cleanQuery.replace(Regex("\\s+"), " ").lowercase(Locale.ROOT)
+            if (sessionId == lastChatSubmissionSession &&
+                fingerprint == lastChatSubmissionText &&
+                now - lastChatSubmissionTime < 1_800L
+            ) return
+
+            lastChatSubmissionText = fingerprint
+            lastChatSubmissionSession = sessionId
+            lastChatSubmissionTime = now
+            val userMsg = ChatMessage(
+                sender = MessageSender.USER,
+                text = cleanQuery,
+                syncStatus = if (activeUserId.value.isBlank()) ChatSyncStatus.SYNCED else ChatSyncStatus.PENDING
+            )
+            _uiState.update { it.copy(chatMessages = it.chatMessages + userMsg, isChatLoading = true) }
+            requestAiAnswer(cleanQuery, sessionId, userMsg)
+        }
     }
 
     fun retryLastChatMessage() {
@@ -745,6 +766,24 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         val userId = activeUserId.value
         if (userId.isBlank() || sessionId.isBlank()) return
         persistChatMessageBestEffort(userId, sessionId, message.copy(syncStatus = ChatSyncStatus.PENDING))
+    }
+
+    fun retryCurrentChatHistorySync() {
+        val userId = activeUserId.value
+        val sessionId = activeChatSessionId
+        if (userId.isBlank() || sessionId.isBlank()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(chatSyncError = null) }
+            val localMessages = runCatching {
+                repository.getLocalChatMessages(userId, sessionId)
+            }.getOrDefault(emptyList())
+            val messagesToRetry = (localMessages + _uiState.value.chatMessages)
+                .distinctBy { it.id }
+                .filter { it.syncStatus != ChatSyncStatus.SYNCED }
+            messagesToRetry.forEach { message ->
+                syncChatMessageBestEffort(userId, sessionId, message.copy(syncStatus = ChatSyncStatus.PENDING))
+            }
+        }
     }
 
     fun cancelAiResponse() {
@@ -880,22 +919,82 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
             runCatching { repository.setChatMessageSyncStatus(userId, message.id, ChatSyncStatus.FAILED) }
             updateChatMessageSyncStatus(message.id, ChatSyncStatus.FAILED)
+            setChatSyncError("Messages are saved on this phone, but cloud backup timed out. Check your connection and retry.")
             Log.w("HealthMindAI", "Chat history sync timed out; message remains saved locally.")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             runCatching { repository.setChatMessageSyncStatus(userId, message.id, ChatSyncStatus.FAILED) }
             updateChatMessageSyncStatus(message.id, ChatSyncStatus.FAILED)
-            Log.w("HealthMindAI", "Chat history sync failed (${e.javaClass.simpleName}).")
+            val syncError = chatSyncFailureMessage(e)
+            setChatSyncError(syncError)
+            val firestoreCode = generateSequence<Throwable>(e) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()?.code
+            Log.w("HealthMindAI", "Chat history sync failed (${e.javaClass.simpleName}, code=$firestoreCode).")
         }
     }
 
     private fun updateChatMessageSyncStatus(messageId: String, status: ChatSyncStatus) {
         _uiState.update { state ->
-            state.copy(chatMessages = state.chatMessages.map { message ->
+            val messages = state.chatMessages.map { message ->
                 if (message.id == messageId) message.copy(syncStatus = status) else message
-            })
+            }
+            state.copy(
+                chatMessages = messages,
+                chatSyncError = if (status == ChatSyncStatus.SYNCED && messages.none { it.syncStatus == ChatSyncStatus.FAILED }) {
+                    null
+                } else state.chatSyncError
+            )
         }
+    }
+
+    private fun setChatSyncError(message: String) {
+        _uiState.update { it.copy(chatSyncError = message) }
+    }
+
+    private fun chatSyncFailureMessage(error: Throwable): String {
+        val firestoreError = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+        return when (firestoreError?.code) {
+            FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+                "Chat is saved on this phone, but Firebase denied cloud backup. Check the Firestore rules for this database."
+            FirebaseFirestoreException.Code.UNAUTHENTICATED ->
+                "Chat is saved on this phone. Sign in again to back up chat history."
+            FirebaseFirestoreException.Code.NOT_FOUND ->
+                "Chat is saved on this phone, but the configured Firestore database was not found."
+            FirebaseFirestoreException.Code.UNAVAILABLE,
+            FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ->
+                "Chat is saved on this phone. Firebase is unavailable; check your connection and retry."
+            else ->
+                "Chat is saved on this phone, but cloud backup failed (${error.javaClass.simpleName}). Retry when ready."
+        }
+    }
+
+    private fun deduplicateChatMessages(messages: List<ChatMessage>): List<ChatMessage> {
+        val ordered = messages.distinctBy { it.id }.sortedBy { it.timestamp }
+        val result = mutableListOf<ChatMessage>()
+        for (message in ordered) {
+            val previous = result.lastOrNull()
+            val sameText = previous?.text?.trim()?.replace(Regex("\\s+"), " ")
+                ?.equals(message.text.trim().replace(Regex("\\s+"), " "), ignoreCase = true) == true
+            if (previous != null && previous.sender == message.sender && sameText &&
+                message.timestamp - previous.timestamp in 0..1_800L
+            ) {
+                val preferred = listOf(previous, message).minBy { syncStatusPriority(it.syncStatus) }
+                result[result.lastIndex] = preferred.copy(timestamp = minOf(previous.timestamp, message.timestamp))
+            } else {
+                result += message
+            }
+        }
+        return result
+    }
+
+    private fun syncStatusPriority(status: ChatSyncStatus): Int = when (status) {
+        ChatSyncStatus.SYNCED -> 0
+        ChatSyncStatus.PENDING -> 1
+        ChatSyncStatus.FAILED -> 2
     }
 
     private fun retryPendingChatHistorySync(userId: String) {

@@ -39,7 +39,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import com.example.ai.ChatMessage
-import com.example.ai.ChatSyncStatus
 import com.example.ai.MessageSender
 import com.example.ui.HealthMindViewModel
 import com.example.ui.theme.*
@@ -182,6 +181,8 @@ fun AiIntelligenceScreen(
         "Can you help me improve my sleep routine?",
         "Explain what my resting heart rate means"
     )
+    val hasChatSyncFailure = uiState.chatMessages.any { it.syncStatus == com.example.ai.ChatSyncStatus.FAILED }
+    val isChatHistorySyncing = uiState.chatMessages.any { it.syncStatus == com.example.ai.ChatSyncStatus.PENDING }
 
     Column(
         modifier = modifier
@@ -289,6 +290,46 @@ fun AiIntelligenceScreen(
             }
         }
 
+        if (hasChatSyncFailure || isChatHistorySyncing) {
+            val failureMessage = uiState.chatSyncError
+                ?: "Some messages are saved on this phone but haven’t reached cloud history."
+            Surface(
+                color = if (hasChatSyncFailure) HealthWarning.copy(alpha = 0.12f) else WarmSurfaceVariant,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = if (hasChatSyncFailure) Icons.Default.CloudOff else Icons.Default.Sync,
+                        contentDescription = null,
+                        tint = if (hasChatSyncFailure) HealthWarning else TextSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (hasChatSyncFailure) failureMessage else "Saving chat history…",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (hasChatSyncFailure) {
+                        TextButton(
+                            onClick = { viewModel.retryCurrentChatHistorySync() },
+                            enabled = !uiState.isChatLoading,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("Retry", color = PrimaryTerracotta, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+
         // Chat Message List
         LazyColumn(
             state = listState,
@@ -303,8 +344,7 @@ fun AiIntelligenceScreen(
                 AiMessageBubble(
                     message = msg,
                     onQuickAction = { action -> viewModel.sendChatMessage(action) },
-                    onRetry = { viewModel.retryLastChatMessage() },
-                    onRetrySync = { viewModel.retryChatHistorySync(msg, uiState.activeChatSessionId) }
+                    onRetry = { viewModel.retryLastChatMessage() }
                 )
             }
 
@@ -453,8 +493,7 @@ fun AiIntelligenceScreen(
 private fun AiMessageBubble(
     message: ChatMessage,
     onQuickAction: (String) -> Unit,
-    onRetry: () -> Unit,
-    onRetrySync: () -> Unit
+    onRetry: () -> Unit
 ) {
     val isUser = message.sender == MessageSender.USER
 
@@ -502,26 +541,6 @@ private fun AiMessageBubble(
                         TextButton(onClick = onRetry, contentPadding = PaddingValues(horizontal = 0.dp)) {
                             Text("Retry", color = PrimaryTerracotta, fontWeight = FontWeight.Bold)
                         }
-                    }
-
-                    when (message.syncStatus) {
-                        ChatSyncStatus.PENDING -> Text(
-                            "Waiting to sync chat history",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TextTertiary
-                        )
-                        ChatSyncStatus.FAILED -> Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                "Not synced",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = HealthWarning
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            TextButton(onClick = onRetrySync, contentPadding = PaddingValues(0.dp)) {
-                                Text("Retry sync", color = PrimaryTerracotta, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                        ChatSyncStatus.SYNCED -> Unit
                     }
 
                     // If anxious or breathing suggestions are made, offer action pills matching Screen 8
