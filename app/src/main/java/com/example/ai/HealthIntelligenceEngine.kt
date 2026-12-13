@@ -7,6 +7,7 @@ import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withTimeout
@@ -157,6 +158,13 @@ class HealthIntelligenceEngine {
         Firebase.ai(backend = GenerativeBackend.googleAI())
             .generativeModel("gemini-3.8-flash")
     }
+    private val chatModel by lazy {
+        Firebase.ai(backend = GenerativeBackend.googleAI())
+            .generativeModel(
+                modelName = "gemini-3.5-flash-lite",
+                generationConfig = generationConfig { maxOutputTokens = 320 }
+            )
+    }
 
     suspend fun answerHealthQuery(
         userQuery: String,
@@ -175,12 +183,12 @@ class HealthIntelligenceEngine {
             currentDailyStepTotal,
             dailyStepSource
         )
-        val conversation = conversationHistory.takeLast(6).joinToString("\n") { message ->
+        val conversation = conversationHistory.takeLast(4).joinToString("\n") { message ->
             val role = if (message.sender == MessageSender.USER) "User" else "Assistant"
-            "$role: ${message.text.take(700)}"
+            "$role: ${message.text.take(280)}"
         }
         val prompt = """
-You are HealthMind AI, a conversational wellness assistant. Answer the user's actual question naturally and concisely. A greeting should receive a short, friendly greeting.
+You are HealthMind AI, a conversational wellness assistant. Answer the user's actual question naturally in at most 120 words. A greeting should receive a short, friendly greeting.
 
 Use only the supplied health context for claims about this user's measurements. If it does not contain the requested data, say that the data is unavailable; never estimate or invent it. Do not invent citations or attribute guidance to an organization unless a source was supplied. This is informational wellness support, not diagnosis or a replacement for professional medical care. Be clear about uncertainty and recommend urgent professional care for severe or concerning symptoms.
 
@@ -198,7 +206,7 @@ ${userQuery.trim()}
         var firstTokenMillis: Long? = null
         try {
             withTimeout(35_000L) {
-                model.generateContentStream(prompt).collect { chunk ->
+                chatModel.generateContentStream(prompt).collect { chunk ->
                     val textChunk = chunk.text.orEmpty()
                     if (textChunk.isNotEmpty()) {
                         if (firstTokenMillis == null) {

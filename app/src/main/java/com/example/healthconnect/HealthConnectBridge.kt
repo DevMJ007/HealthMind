@@ -414,9 +414,15 @@ class HealthConnectBridge(private val context: Context) {
         } catch (e: Exception) {
             Log.e(TAG, "Health Connect sync failed (${e.javaClass.simpleName}): ${e.message}")
             _connectionState.value = HealthConnectConnectionState.CONNECTED
+            val detail = e.message?.replace(Regex("[\\r\\n\\t]+"), " ")?.take(150)
+            val friendlyMessage = if (detail?.contains("offline", ignoreCase = true) == true) {
+                "Health Connect is available, but your wearable has not published its latest data yet. Open the wearable app, let it finish syncing, then tap Refresh."
+            } else {
+                "Health Connect could not refresh right now (${e.javaClass.simpleName}). Your saved data is still available; tap Refresh to try again."
+            }
             HealthSyncResult(
                 outcome = HealthSyncOutcome.FAILED,
-                message = "Sync failed (${e.javaClass.simpleName}): ${e.message?.replace(Regex("[\\r\\n\\t]+"), " ")?.take(150)?.ifBlank { null } ?: "check Health Connect access and retry"}.",
+                message = friendlyMessage,
                 lastAttemptTime = attemptTime,
                 lastSuccessfulSyncTime = _lastSuccessfulSyncTimestamp.value
             )

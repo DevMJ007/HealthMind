@@ -1,6 +1,9 @@
 package com.example.ui
 
 import android.app.Application
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.util.Log
 import androidx.core.content.FileProvider
@@ -120,6 +123,18 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
     )
     // Step tracking bridge - native sensor fallback
     private val stepCounterBridge = StepCounterSensorBridge(application)
+    private val connectivityManager = application.getSystemService(ConnectivityManager::class.java)
+    @Volatile private var lastNetworkRecoveryAt = 0L
+    private val connectivityCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return
+            val now = System.currentTimeMillis()
+            if (now - lastNetworkRecoveryAt < 30_000L) return
+            lastNetworkRecoveryAt = now
+            activeUserId.value.takeIf { it.isNotBlank() }?.let(::retryPendingChatHistorySync)
+            if (autoSync.value) syncHealthConnectNow(showNotifications = false, force = true)
+        }
+    }
     private val healthSyncMutex = Mutex()
     private val chatHistorySyncMutex = Mutex()
     @Volatile private var activeDocumentUpload: Job? = null
@@ -207,7 +222,9 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
             refreshDailyStepTotal()
             activeUserId.value.takeIf { it.isNotBlank() }?.let(::retryPendingChatHistorySync)
             if (autoSync.value) {
-                syncHealthConnectNow(showNotifications = false)
+                // A wearable companion may have just published new records while HealthMind
+                // was in the background. Bypass the short freshness cache on foreground.
+                syncHealthConnectNow(showNotifications = false, force = true)
             }
         }
     }
@@ -290,6 +307,9 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
     init {
+        runCatching { connectivityManager?.registerDefaultNetworkCallback(connectivityCallback) }
+            .onFailure { Log.w("HealthMindSync", "Could not observe connectivity recovery.") }
+
         viewModelScope.launch {
             authManager.authState.collectLatest { authState ->
                 val uid = (authState as? AuthState.Authenticated)?.user?.uid.orEmpty()
@@ -362,6 +382,12 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         }
 
         initChatMessages()
+    }
+
+    override fun onCleared() {
+        runCatching { connectivityManager?.unregisterNetworkCallback(connectivityCallback) }
+        stepCounterBridge.stopTracking()
+        super.onCleared()
     }
 
     private fun initChatMessages() {
@@ -619,7 +645,8 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 healthConnectBridge.recordSyncCompleted(successful = syncSucceeded)
                 refreshDailyStepTotal()
-                shouldRetry = allowRetry && result.outcome == HealthSyncOutcome.FAILED
+                shouldRetry = allowRetry && result.outcome == HealthSyncOutcome.FAILED &&
+                    !result.message.contains("offline", ignoreCase = true)
 
                 val granted = healthConnectBridge.grantedPermissions.value
                 val syncStatus = when (result.outcome) {
@@ -911,16 +938,17 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         }
         try {
             repository.saveChatMessageLocally(userId, sessionId, message, ChatSyncStatus.PENDING)
-            withTimeout(8_000L) {
+            withTimeout(20_000L) {
                 chatHistorySyncMutex.withLock { persistChatMessage(userId, sessionId, message) }
             }
             repository.setChatMessageSyncStatus(userId, message.id, ChatSyncStatus.SYNCED)
             updateChatMessageSyncStatus(message.id, ChatSyncStatus.SYNCED)
         } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-            runCatching { repository.setChatMessageSyncStatus(userId, message.id, ChatSyncStatus.FAILED) }
-            updateChatMessageSyncStatus(message.id, ChatSyncStatus.FAILED)
-            setChatSyncError("Messages are saved on this phone, but cloud backup timed out. Check your connection and retry.")
-            Log.w("HealthMindAI", "Chat history sync timed out; message remains saved locally.")
+            // Firestore queues writes while offline. Keep the durable local copy pending so
+            // the UI doesn't falsely report data loss; foreground/retry can resume backup.
+            runCatching { repository.setChatMessageSyncStatus(userId, message.id, ChatSyncStatus.PENDING) }
+            updateChatMessageSyncStatus(message.id, ChatSyncStatus.PENDING)
+            Log.w("HealthMindAI", "Chat history backup is still pending; message remains saved locally.")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

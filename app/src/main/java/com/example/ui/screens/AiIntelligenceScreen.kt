@@ -169,12 +169,6 @@ fun AiIntelligenceScreen(
         }
     }
 
-    LaunchedEffect(uiState.chatMessages.lastOrNull()?.id, uiState.chatMessages.lastOrNull()?.isError) {
-        if (uiState.chatMessages.lastOrNull()?.isError == true) {
-            inputQuery = uiState.chatMessages.lastOrNull { it.sender == MessageSender.USER }?.text.orEmpty()
-        }
-    }
-
     val suggestionQuestions = listOf(
         "I've been feeling anxious lately, any tips?",
         "How is my activity trending this week?",
@@ -312,12 +306,12 @@ fun AiIntelligenceScreen(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = if (hasChatSyncFailure) failureMessage else "Saving chat history…",
+                        text = if (hasChatSyncFailure) failureMessage else "Saved on this phone · cloud backup is queued and will retry automatically.",
                         style = MaterialTheme.typography.labelSmall,
                         color = TextPrimary,
                         modifier = Modifier.weight(1f)
                     )
-                    if (hasChatSyncFailure) {
+                    if (hasChatSyncFailure || isChatHistorySyncing) {
                         TextButton(
                             onClick = { viewModel.retryCurrentChatHistorySync() },
                             enabled = !uiState.isChatLoading,
