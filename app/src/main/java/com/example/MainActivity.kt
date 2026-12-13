@@ -1,5 +1,7 @@
 package com.example
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -134,6 +136,53 @@ fun HealthMindApp(
     LaunchedEffect(authState) {
         if (authState is AuthState.Authenticated) {
             viewModel.maybeAutoSyncOnLaunch()
+        }
+    }
+
+    LaunchedEffect(viewModel, context) {
+        viewModel.sosManager.smsComposerRequests.collect { request ->
+            val addressOptions = listOf(
+                request.recipients.joinToString(";"),
+                request.recipients.first()
+            ).distinct()
+            var openedRecipientCount = 0
+            for (addresses in addressOptions) {
+                val opened = runCatching {
+                    val smsIntent = Intent(Intent.ACTION_SENDTO).apply {
+                        data = Uri.parse("smsto:$addresses")
+                        putExtra("sms_body", request.message)
+                        putExtra(Intent.EXTRA_TEXT, request.message)
+                    }
+                    context.startActivity(smsIntent)
+                }.isSuccess
+                if (opened) {
+                    openedRecipientCount = if (addresses.contains(';')) request.recipients.size else 1
+                    break
+                }
+            }
+
+            if (openedRecipientCount == 0) {
+                openedRecipientCount = runCatching {
+                    val smsIntent = Intent(Intent.ACTION_VIEW).apply {
+                        data = Uri.parse("sms:${request.recipients.first()}")
+                        putExtra("sms_body", request.message)
+                        putExtra(Intent.EXTRA_TEXT, request.message)
+                    }
+                    context.startActivity(smsIntent)
+                    1
+                }.getOrDefault(0)
+            }
+
+            if (openedRecipientCount == 0) {
+                runCatching {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TEXT, request.message)
+                    }
+                    context.startActivity(Intent.createChooser(shareIntent, "Send SOS alert"))
+                }
+            }
+            viewModel.sosManager.onSmsComposerLaunchResult(request.id, openedRecipientCount)
         }
     }
 

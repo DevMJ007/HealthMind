@@ -24,10 +24,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
@@ -41,6 +43,12 @@ enum class SosActivationState {
     ACTIVE,
     STOPPED
 }
+
+data class SosSmsComposerRequest(
+    val id: String,
+    val recipients: List<String>,
+    val message: String
+)
 
 class SosManager(
     private val context: Context,
@@ -68,6 +76,8 @@ class SosManager(
 
     private val _alertDeliveryStatus = MutableStateFlow<String?>(null)
     val alertDeliveryStatus: StateFlow<String?> = _alertDeliveryStatus.asStateFlow()
+    private val smsComposerChannel = Channel<SosSmsComposerRequest>(Channel.BUFFERED)
+    val smsComposerRequests = smsComposerChannel.receiveAsFlow()
 
     private var countdownJob: Job? = null
     private var locationCallback: LocationCallback? = null
@@ -79,6 +89,7 @@ class SosManager(
     private var realLocationTimestamp: Long? = null
     private var lastPreparedAlertMessage: String? = null
     private var lastPreparedAlertRecipients: List<String> = emptyList()
+    private var latestSmsRequestId: String? = null
 
     init {
         activeInstance = this
@@ -356,6 +367,18 @@ class SosManager(
         }
     }
 
+    fun onSmsComposerLaunchResult(requestId: String, openedRecipientCount: Int) {
+        if (requestId != latestSmsRequestId) return
+        _alertDeliveryStatus.value = when {
+            openedRecipientCount <= 0 ->
+                "No SMS app could open. SOS tracking is active; install or select a messaging app, then retry."
+            openedRecipientCount < lastPreparedAlertRecipients.size ->
+                "SMS opened for one saved contact. This messaging app did not accept the full recipient list; tap Send, then retry for the other contacts."
+            else ->
+                "SMS opened with the SOS alert and map link addressed to your saved contact(s). Review it and tap Send."
+        }
+    }
+
     private fun openSosShareSheet(alertMessage: String) {
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
@@ -372,25 +395,15 @@ class SosManager(
     private fun openSosMessageComposer(phoneNumbers: List<String>, alertMessage: String): Boolean {
         val recipients = phoneNumbers.mapNotNull(::normalizeEmergencyPhone).distinct()
         if (recipients.isEmpty()) return false
-
-        // Try the complete recipient list first, then the first saved contact in case an SMS
-        // app on the device does not accept multiple addresses in a single smsto URI.
-        val addressLists = listOf(recipients.joinToString(";"), recipients.first()).distinct()
-        for (addresses in addressLists) {
-            val opened = runCatching {
-                val smsIntent = Intent(Intent.ACTION_SENDTO).apply {
-                    data = Uri.parse("smsto:$addresses")
-                    putExtra("sms_body", alertMessage)
-                    putExtra(Intent.EXTRA_TEXT, alertMessage)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(smsIntent)
-            }.isSuccess
-            if (opened) return true
-        }
-
-        openSosShareSheet(alertMessage)
-        return false
+        val request = SosSmsComposerRequest(
+            id = UUID.randomUUID().toString(),
+            recipients = recipients,
+            message = alertMessage
+        )
+        latestSmsRequestId = request.id
+        _alertDeliveryStatus.value = "Opening your SMS app with the emergency alert…"
+        scope.launch { smsComposerChannel.send(request) }
+        return true
     }
 
     @SuppressLint("MissingPermission")

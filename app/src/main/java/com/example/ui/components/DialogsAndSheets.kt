@@ -865,7 +865,7 @@ fun ActiveSosLiveMapScreen(
 
         // Emergency Notice
         Text(
-            text = "Emergency Disclaimer: HealthMind AI is an assistance feature and not an emergency service. In acute life-threatening situations, dial 911 or local emergency services directly.",
+            text = "Emergency Disclaimer: HealthMind AI is an assistance feature, not an emergency service. For emergencies in India, call 112.",
             style = MaterialTheme.typography.labelSmall,
             color = TextSecondary,
             textAlign = TextAlign.Center,
