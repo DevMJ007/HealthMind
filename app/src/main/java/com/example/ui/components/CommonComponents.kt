@@ -50,6 +50,61 @@ import java.time.temporal.ChronoUnit
 import java.util.*
 
 @Composable
+fun HealthMindSnackbarHost(hostState: SnackbarHostState) {
+    SnackbarHost(hostState = hostState) { snackbarData ->
+        val isError = snackbarData.visuals.message.contains(
+            Regex("failed|error|denied|could not|unable|unavailable|timed out|timeout", RegexOption.IGNORE_CASE)
+        )
+        val container = if (isError) HealthDanger.copy(alpha = 0.10f) else WarmSurface
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            color = container,
+            contentColor = TextPrimary,
+            shape = RoundedCornerShape(18.dp),
+            border = androidx.compose.foundation.BorderStroke(
+                1.dp,
+                if (isError) HealthDanger.copy(alpha = 0.35f) else WarmBorder
+            ),
+            shadowElevation = 6.dp
+        ) {
+            Row(
+                modifier = Modifier.padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = if (isError) Icons.Default.Warning else Icons.Default.Info,
+                    contentDescription = null,
+                    tint = if (isError) HealthDanger else PrimaryTerracotta,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = snackbarData.visuals.message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextPrimary,
+                    modifier = Modifier.weight(1f)
+                )
+                snackbarData.visuals.actionLabel?.let { actionLabel ->
+                    TextButton(
+                        onClick = snackbarData::performAction,
+                        contentPadding = PaddingValues(horizontal = 8.dp)
+                    ) {
+                        Text(actionLabel, color = PrimaryTerracotta)
+                    }
+                }
+                if (snackbarData.visuals.withDismissAction) {
+                    IconButton(onClick = snackbarData::dismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = TextSecondary)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun DashboardOverviewCard(
     title: String,
     valueText: String,

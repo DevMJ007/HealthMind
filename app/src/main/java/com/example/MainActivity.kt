@@ -156,7 +156,7 @@ fun HealthMindApp(
     }
 
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = { HealthMindSnackbarHost(snackbarHostState) },
         bottomBar = { NavigationBar(
             containerColor = WarmSurface,
             tonalElevation = 4.dp,

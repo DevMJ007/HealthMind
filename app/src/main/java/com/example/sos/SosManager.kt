@@ -97,6 +97,10 @@ class SosManager(
         return fineLocation || coarseLocation
     }
 
+    fun notifyLocationPermissionRequired() {
+        _locationStatusMessage.value = "Allow precise or approximate location to include your map link in the SOS text."
+    }
+
     fun createLocationSettingsIntent(): Intent {
         return Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
             data = Uri.fromParts("package", context.packageName, null)
@@ -164,6 +168,11 @@ class SosManager(
         userName: String = "User"
     ) {
         if (_activationState.value == SosActivationState.ACTIVE) return
+        if (!hasLocationPermission()) {
+            notifyLocationPermissionRequired()
+            _alertDeliveryStatus.value = "SOS was not started. Allow location access so the SMS can include your map link, then try again."
+            return
+        }
         countdownJob?.cancel()
         _alertDeliveryStatus.value = "Preparing emergency alert…"
 
@@ -317,8 +326,12 @@ class SosManager(
             return
         }
 
-        _alertDeliveryStatus.value = "Your messaging app is opening with the SOS and location ready. Tap Send to alert your contacts."
-        openSosMessageComposer(recipients.map { it.first }, alertMessage)
+        val composerOpened = openSosMessageComposer(recipients.map { it.first }, alertMessage)
+        _alertDeliveryStatus.value = if (composerOpened) {
+            "SMS is open with the SOS and map link addressed to your saved contact(s). Review it and tap Send."
+        } else {
+            "No SMS app could open. Your SOS tracking is active; use Open Messages to retry or share the alert manually."
+        }
     }
 
     private fun normalizeEmergencyPhone(value: String): String? {
@@ -335,8 +348,12 @@ class SosManager(
     fun retrySosAlertInMessages() {
         val message = lastPreparedAlertMessage ?: return
         if (lastPreparedAlertRecipients.isEmpty()) return
-        _alertDeliveryStatus.value = "Messages is open with the alert ready. Tap Send to retry."
-        openSosMessageComposer(lastPreparedAlertRecipients, message)
+        val composerOpened = openSosMessageComposer(lastPreparedAlertRecipients, message)
+        _alertDeliveryStatus.value = if (composerOpened) {
+            "SMS is open with the SOS and map link ready. Tap Send to retry."
+        } else {
+            "No SMS app could open. Your SOS tracking is active; use Share to send the alert manually."
+        }
     }
 
     private fun openSosShareSheet(alertMessage: String) {
@@ -352,21 +369,28 @@ class SosManager(
         }
     }
 
-    private fun openSosMessageComposer(phoneNumbers: List<String>, alertMessage: String) {
-        if (phoneNumbers.isEmpty()) {
-            openSosShareSheet(alertMessage)
-            return
+    private fun openSosMessageComposer(phoneNumbers: List<String>, alertMessage: String): Boolean {
+        val recipients = phoneNumbers.mapNotNull(::normalizeEmergencyPhone).distinct()
+        if (recipients.isEmpty()) return false
+
+        // Try the complete recipient list first, then the first saved contact in case an SMS
+        // app on the device does not accept multiple addresses in a single smsto URI.
+        val addressLists = listOf(recipients.joinToString(";"), recipients.first()).distinct()
+        for (addresses in addressLists) {
+            val opened = runCatching {
+                val smsIntent = Intent(Intent.ACTION_SENDTO).apply {
+                    data = Uri.parse("smsto:$addresses")
+                    putExtra("sms_body", alertMessage)
+                    putExtra(Intent.EXTRA_TEXT, alertMessage)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(smsIntent)
+            }.isSuccess
+            if (opened) return true
         }
-        val smsIntent = Intent(Intent.ACTION_SENDTO).apply {
-            data = Uri.parse("smsto:" + phoneNumbers.distinct().joinToString(";"))
-            putExtra("sms_body", alertMessage)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching { context.startActivity(smsIntent) }
-            .onFailure {
-                _alertDeliveryStatus.value = "No messaging app could open. Use Share to send the SOS and location manually."
-                openSosShareSheet(alertMessage)
-            }
+
+        openSosShareSheet(alertMessage)
+        return false
     }
 
     @SuppressLint("MissingPermission")

@@ -693,6 +693,7 @@ fun ActiveSosLiveMapScreen(
     val deliveryNeedsAction = alertDeliveryStatus?.let { status ->
         status.contains("failed", ignoreCase = true) ||
             status.contains("could not", ignoreCase = true) ||
+            status.contains("no sms app", ignoreCase = true) ||
             status.contains("did not confirm", ignoreCase = true) ||
             status.contains("not sent yet", ignoreCase = true) ||
             status.contains("invalid", ignoreCase = true)

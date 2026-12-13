@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.auth.AuthState
 import com.example.ui.HealthMindViewModel
+import com.example.ui.components.HealthMindSnackbarHost
 import com.example.ui.theme.*
 
 @Composable
@@ -52,7 +53,7 @@ fun AuthScreen(
     }
 
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = { HealthMindSnackbarHost(snackbarHostState) },
         containerColor = WarmBackground,
         modifier = modifier.fillMaxSize()
     ) { innerPadding ->

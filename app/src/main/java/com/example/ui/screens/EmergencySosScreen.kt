@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -46,6 +49,17 @@ fun EmergencySosScreen(
     val alertDeliveryStatus by viewModel.sosManager.alertDeliveryStatus.collectAsState()
 
     var elapsedSeconds by remember { mutableStateOf(0) }
+    var pendingSosContacts by remember { mutableStateOf<List<EmergencyContact>>(emptyList()) }
+    var pendingSosUserName by remember { mutableStateOf("User") }
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        if (results.values.any { it }) {
+            viewModel.sosManager.activateSos(pendingSosContacts, pendingSosUserName)
+        } else {
+            viewModel.sosManager.notifyLocationPermissionRequired()
+        }
+    }
 
     LaunchedEffect(sosState, currentSession) {
         if (sosState == SosActivationState.ACTIVE) {
@@ -102,7 +116,18 @@ fun EmergencySosScreen(
                 accuracyMeters = locationHistory.lastOrNull()?.accuracy,
                 onSendSos = { selectedContacts ->
                     val userName = (viewModel.authManager.authState.value as? AuthState.Authenticated)?.user?.displayName ?: "User"
-                    viewModel.sosManager.activateSos(selectedContacts, userName)
+                    if (viewModel.sosManager.hasLocationPermission()) {
+                        viewModel.sosManager.activateSos(selectedContacts, userName)
+                    } else {
+                        pendingSosContacts = selectedContacts
+                        pendingSosUserName = userName
+                        locationPermissionLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.ACCESS_FINE_LOCATION,
+                                Manifest.permission.ACCESS_COARSE_LOCATION
+                            )
+                        )
+                    }
                 }
             )
         }

@@ -60,6 +60,7 @@ import java.text.SimpleDateFormat
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.*
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipInputStream
 import kotlin.coroutines.coroutineContext
 
@@ -124,6 +125,8 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
     // Step tracking bridge - native sensor fallback
     private val stepCounterBridge = StepCounterSensorBridge(application)
     private val connectivityManager = application.getSystemService(ConnectivityManager::class.java)
+    private val goalsSyncMutex = Mutex()
+    private val pendingGoalCloudSaveUsers = ConcurrentHashMap.newKeySet<String>()
     @Volatile private var lastNetworkRecoveryAt = 0L
     private val connectivityCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
@@ -131,7 +134,20 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
             val now = System.currentTimeMillis()
             if (now - lastNetworkRecoveryAt < 30_000L) return
             lastNetworkRecoveryAt = now
-            activeUserId.value.takeIf { it.isNotBlank() }?.let(::retryPendingChatHistorySync)
+            activeUserId.value.takeIf { it.isNotBlank() }?.let { userId ->
+                retryPendingChatHistorySync(userId)
+                val preferLocalGoals = pendingGoalCloudSaveUsers.remove(userId)
+                viewModelScope.launch {
+                    runCatching { syncHealthGoalsWithCloud(userId, preferLocalGoals) }
+                        .onFailure { error ->
+                            if (!isOfflineFirestoreError(error)) {
+                                _uiState.update {
+                                    it.copy(notificationMessage = "Your goals are saved on this phone, but cloud sync needs attention.")
+                                }
+                            }
+                        }
+                }
+            }
             if (autoSync.value) syncHealthConnectNow(showNotifications = false, force = true)
         }
     }
@@ -195,8 +211,12 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
             if (uid.isNotBlank()) {
                 runCatching { firestoreSyncManager.saveHealthGoals(uid, goals) }
                     .onFailure { error ->
-                        _uiState.update {
-                            it.copy(notificationMessage = "Goal saved on this device. Cloud sync failed: ${error.message ?: "try again later"}")
+                        if (isOfflineFirestoreError(error)) {
+                            pendingGoalCloudSaveUsers.add(uid)
+                        } else {
+                            _uiState.update {
+                                it.copy(notificationMessage = "Your goals are saved on this phone, but cloud sync needs attention.")
+                            }
                         }
                     }
             }
@@ -317,18 +337,14 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 repository.setActiveUser(uid)
                 restoreChatHistoryForUser(uid)
                 if (uid.isNotBlank()) {
-                    runCatching {
-                        val remoteGoals = firestoreSyncManager.loadHealthGoals(uid)
-                        if (remoteGoals != null) {
-                            settingsRepository.setGoals(uid, remoteGoals)
-                        } else {
-                            firestoreSyncManager.saveHealthGoals(uid, settingsRepository.goalsForUser(uid).first())
+                    runCatching { syncHealthGoalsWithCloud(uid) }
+                        .onFailure { error ->
+                            if (!isOfflineFirestoreError(error)) {
+                                _uiState.update {
+                                    it.copy(notificationMessage = "Your goals are available on this phone, but cloud sync needs attention.")
+                                }
+                            }
                         }
-                    }.onFailure { error ->
-                        _uiState.update {
-                            it.copy(notificationMessage = "Using this device's saved goals. Cloud goal sync failed: ${error.message ?: "try again later"}")
-                        }
-                    }
                 }
             }
         }
@@ -388,6 +404,32 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         runCatching { connectivityManager?.unregisterNetworkCallback(connectivityCallback) }
         stepCounterBridge.stopTracking()
         super.onCleared()
+    }
+
+    private suspend fun syncHealthGoalsWithCloud(userId: String, preferLocalGoals: Boolean = false) {
+        goalsSyncMutex.withLock {
+            if (preferLocalGoals) {
+                firestoreSyncManager.saveHealthGoals(userId, settingsRepository.goalsForUser(userId).first())
+                return@withLock
+            }
+            val remoteGoals = firestoreSyncManager.loadHealthGoals(userId)
+            if (remoteGoals != null) {
+                settingsRepository.setGoals(userId, remoteGoals)
+            } else {
+                firestoreSyncManager.saveHealthGoals(userId, settingsRepository.goalsForUser(userId).first())
+            }
+        }
+    }
+
+    private fun isOfflineFirestoreError(error: Throwable): Boolean {
+        val causes = generateSequence(error) { it.cause }.take(8).toList()
+        val firestoreCode = causes.filterIsInstance<FirebaseFirestoreException>().firstOrNull()?.code
+        return firestoreCode == FirebaseFirestoreException.Code.UNAVAILABLE ||
+            firestoreCode == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ||
+            causes.any { cause ->
+                cause.message?.contains("offline", ignoreCase = true) == true ||
+                    cause.javaClass.simpleName in setOf("UnknownHostException", "ConnectException", "SocketTimeoutException")
+            }
     }
 
     private fun initChatMessages() {
