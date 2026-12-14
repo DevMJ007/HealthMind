@@ -31,10 +31,13 @@ import com.example.domain.model.MetricStatus
 import com.example.domain.model.dailyStepTotalsByDate
 import com.example.domain.model.formatGoalProgressLabel
 import com.example.ui.HealthMindViewModel
+import com.example.ui.rememberCurrentLocalDate
 import com.example.ui.components.*
 import com.example.ui.theme.*
 import java.text.SimpleDateFormat
 import java.time.Instant
+import java.time.ZoneId
+import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.*
 
@@ -51,6 +54,7 @@ fun ActivityDetailScreen(
     val hourlyStepTotals by viewModel.hourlyStepTotals.collectAsState()
     val goals by viewModel.goals.collectAsState()
     val autoSyncEnabled by viewModel.autoSync.collectAsState()
+    val currentDate = rememberCurrentLocalDate()
     var selectedTab by remember { mutableStateOf(0) }
     val tabs = listOf("Day", "Week", "Month")
     val selectedPeriod = when (selectedTab) {
@@ -58,7 +62,10 @@ fun ActivityDetailScreen(
         2 -> HealthPeriod.MONTH
         else -> HealthPeriod.DAY
     }
-    val range = HealthPeriods.current(selectedPeriod)
+    val range = HealthPeriods.current(
+        selectedPeriod,
+        now = ZonedDateTime.now(ZoneId.systemDefault()).with(currentDate)
+    )
     val stepRecords = uiState.records.filter {
         it.type == HealthMetricType.STEPS && range.contains(it.timestamp) && it.value.isFinite() && it.value >= 0.0
     }

@@ -39,6 +39,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import com.example.ai.ChatMessage
+import com.example.ai.ChatSessionSummary
 import com.example.ai.MessageSender
 import com.example.ui.HealthMindViewModel
 import com.example.ui.theme.*
@@ -54,6 +55,7 @@ fun AiIntelligenceScreen(
     val uiState by viewModel.uiState.collectAsState()
     var inputQuery by remember { mutableStateOf(initialPrompt ?: "") }
     var isHistoryMenuExpanded by remember { mutableStateOf(false) }
+    var chatToDelete by remember { mutableStateOf<ChatSessionSummary?>(null) }
     var isListening by remember { mutableStateOf(false) }
     var voiceStatus by remember { mutableStateOf<String?>(null) }
     var textBeforeVoice by remember { mutableStateOf("") }
@@ -169,6 +171,15 @@ fun AiIntelligenceScreen(
         }
     }
 
+    LaunchedEffect(chatToDelete?.id, uiState.chatSessions, uiState.deletingChatSessionId) {
+        val selectedSession = chatToDelete ?: return@LaunchedEffect
+        if (uiState.deletingChatSessionId != selectedSession.id &&
+            uiState.chatSessions.none { it.id == selectedSession.id }
+        ) {
+            chatToDelete = null
+        }
+    }
+
     val suggestionQuestions = listOf(
         "I've been feeling anxious lately, any tips?",
         "How is my activity trending this week?",
@@ -246,6 +257,21 @@ fun AiIntelligenceScreen(
                                 onClick = {
                                     isHistoryMenuExpanded = false
                                     viewModel.loadChatSession(session.id)
+                                },
+                                trailingIcon = {
+                                    IconButton(
+                                        onClick = {
+                                            isHistoryMenuExpanded = false
+                                            chatToDelete = session
+                                        },
+                                        enabled = uiState.deletingChatSessionId == null
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Delete,
+                                            contentDescription = "Delete ${session.title}",
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    }
                                 }
                             )
                         }
@@ -480,6 +506,33 @@ fun AiIntelligenceScreen(
                 }
             }
         }
+    }
+
+    chatToDelete?.let { session ->
+        val deleting = uiState.deletingChatSessionId == session.id
+        AlertDialog(
+            onDismissRequest = { chatToDelete = null },
+            title = { Text("Delete this chat?") },
+            text = { Text("\"${session.title}\" will be removed from this phone now. Cloud deletion will run in the background and retry if the connection is unavailable.") },
+            confirmButton = {
+                TextButton(
+                    onClick = { viewModel.deleteChatSession(session.id) },
+                    enabled = !deleting
+                ) {
+                    if (deleting) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        Text("Delete", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { chatToDelete = null }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            },
+            containerColor = WarmSurface
+        )
     }
 }
 

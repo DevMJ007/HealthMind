@@ -153,6 +153,38 @@ class FirestoreSyncManager(private val context: Context) {
         }
     }
 
+    suspend fun deleteChatSession(userId: String, sessionId: String) {
+        if (userId.isBlank() || sessionId.isBlank()) return
+        check(FirebaseAuth.getInstance().currentUser?.uid == userId) {
+            "The signed-in Firebase account changed before chat deletion."
+        }
+        val session = firestore.collection("users").document(userId)
+            .collection("chat_sessions").document(sessionId)
+        val messages = session.collection("messages")
+        var lastDeletedDocument: com.google.firebase.firestore.DocumentSnapshot? = null
+        var sessionDeletedInBatch = false
+        while (true) {
+            var query = messages
+                .orderBy(com.google.firebase.firestore.FieldPath.documentId())
+                .limit(500)
+            lastDeletedDocument?.let { query = query.startAfter(it) }
+            val page = query.get().await().documents
+            if (page.isEmpty()) break
+            val batch = firestore.batch()
+            page.forEach { batch.delete(it.reference) }
+            if (page.size < 500) {
+                // A batch can hold at most 500 writes. For normal chats, remove
+                // every message and its parent session in this same commit.
+                batch.delete(session)
+                sessionDeletedInBatch = true
+            }
+            batch.commit().await()
+            lastDeletedDocument = page.last()
+            if (page.size < 500) break
+        }
+        if (!sessionDeletedInBatch) session.delete().await()
+    }
+
     /**
      * Stores or updates the user profile in Firestore under /users/{userId}
      */

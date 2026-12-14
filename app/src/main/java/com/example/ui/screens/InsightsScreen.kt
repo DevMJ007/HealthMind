@@ -159,7 +159,7 @@ fun InsightsScreen(
                                         .weight(1f)
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(if (isSelected) PrimaryTerracotta else Color.Transparent)
-                                        .clickable { selectedReportType = type }
+                                        .clickable(enabled = !uiState.isGeneratingReport) { selectedReportType = type }
                                         .padding(vertical = 8.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
@@ -180,14 +180,26 @@ fun InsightsScreen(
                                 viewModel.generateReport(selectedReportType)
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = PrimaryTerracotta),
+                            enabled = !uiState.isGeneratingReport,
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("generate_report_button")
                         ) {
-                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                            if (uiState.isGeneratingReport) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = WarmSurface,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                            }
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Generate $selectedReportType Report", color = WarmSurface)
+                            Text(
+                                if (uiState.isGeneratingReport) "Generating AI report…" else "Generate $selectedReportType Report",
+                                color = WarmSurface
+                            )
                         }
                     }
                 }
@@ -211,7 +223,7 @@ fun InsightsScreen(
                             ) {
                                 Column {
                                     Text(
-                                        text = "${report.type} Clinical Health Report",
+                                        text = "${report.type} AI Health Report",
                                         style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                                         color = TextPrimary
                                     )
@@ -222,13 +234,13 @@ fun InsightsScreen(
                                     )
                                 }
                                 Surface(
-                                    color = HealthSuccess.copy(alpha = 0.15f),
+                                    color = WarmSurfaceVariant,
                                     shape = RoundedCornerShape(8.dp)
                                 ) {
                                     Text(
-                                        text = report.confidenceLevel.split(" ").first() + " Confidence",
+                                        text = report.confidenceLevel,
                                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                        color = HealthSuccess,
+                                        color = TextSecondary,
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                     )
                                 }
@@ -246,6 +258,19 @@ fun InsightsScreen(
                             Text(
                                 text = report.summary,
                                 style = MaterialTheme.typography.bodyMedium,
+                                color = TextSecondary
+                            )
+
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Text(
+                                text = "Data reviewed",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = TextPrimary
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = report.supportingData,
+                                style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
                             )
 
@@ -310,13 +335,21 @@ fun InsightsScreen(
                             ) {
                                 Column(modifier = Modifier.padding(12.dp)) {
                                     Text(
-                                        text = "Retrieved Medical Evidence & Limitations",
+                                    text = "Evidence and limitations",
                                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                                         color = TextPrimary
                                     )
                                     Spacer(modifier = Modifier.height(4.dp))
-                                    report.evidenceSources.forEach { src ->
-                                        Text(text = "• $src", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                                    if (report.evidenceSources.isEmpty()) {
+                                        Text(
+                                            text = "No external medical sources were used for this summary.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = TextSecondary
+                                        )
+                                    } else {
+                                        report.evidenceSources.forEach { src ->
+                                            Text(text = "• $src", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                                        }
                                     }
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Text(

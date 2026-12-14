@@ -98,6 +98,8 @@ data class UiState(
     val activeChatSessionId: String = "",
     val chatSyncError: String? = null,
     val isChatLoading: Boolean = false,
+    val isGeneratingReport: Boolean = false,
+    val deletingChatSessionId: String? = null,
     val generatedReport: HealthReport? = null,
     val selectedMetricForDetail: HealthMetricType? = null,
     val isManualEntryOpen: Boolean = false,
@@ -126,6 +128,8 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
     private val stepCounterBridge = StepCounterSensorBridge(application)
     private val connectivityManager = application.getSystemService(ConnectivityManager::class.java)
     private val goalsSyncMutex = Mutex()
+    private val deletingChatSessionIds = ConcurrentHashMap.newKeySet<String>()
+    private val pendingChatDeletionJobs = ConcurrentHashMap.newKeySet<String>()
     private val pendingGoalCloudSaveUsers = ConcurrentHashMap.newKeySet<String>()
     @Volatile private var lastNetworkRecoveryAt = 0L
     private val connectivityCallback = object : ConnectivityManager.NetworkCallback() {
@@ -136,6 +140,7 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
             lastNetworkRecoveryAt = now
             activeUserId.value.takeIf { it.isNotBlank() }?.let { userId ->
                 retryPendingChatHistorySync(userId)
+                retryPendingChatDeletions(userId)
                 val preferLocalGoals = pendingGoalCloudSaveUsers.remove(userId)
                 viewModelScope.launch {
                     runCatching { syncHealthGoalsWithCloud(userId, preferLocalGoals) }
@@ -227,20 +232,14 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch { settingsRepository.setNotificationPrefs(prefs) }
     }
 
-    /** Runs a Health Connect sync on app start if auto-sync is enabled. */
-    fun maybeAutoSyncOnLaunch() {
-        viewModelScope.launch {
-            if (autoSync.value) {
-                syncHealthConnectNow(showNotifications = false)
-            }
-        }
-    }
-
     fun onAppForegrounded() {
         stepCounterBridge.startTracking()
         viewModelScope.launch {
             refreshDailyStepTotal()
-            activeUserId.value.takeIf { it.isNotBlank() }?.let(::retryPendingChatHistorySync)
+            activeUserId.value.takeIf { it.isNotBlank() }?.let { userId ->
+                retryPendingChatHistorySync(userId)
+                retryPendingChatDeletions(userId)
+            }
             if (autoSync.value) {
                 // A wearable companion may have just published new records while HealthMind
                 // was in the background. Bypass the short freshness cache on foreground.
@@ -458,9 +457,12 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
             _uiState.update { it.copy(chatSessions = emptyList(), chatMessages = listOf(welcome), activeChatSessionId = activeChatSessionId) }
             return
         }
+        val pendingDeletions = runCatching { repository.getPendingChatSessionDeletions(userId).toSet() }
+            .getOrDefault(emptySet())
+        deletingChatSessionIds.addAll(pendingDeletions)
         try {
-            val sessions = firestoreSyncManager.getChatSessions(userId)
-            val pending = repository.getPendingChatMessages(userId)
+            val sessions = firestoreSyncManager.getChatSessions(userId).filterNot { it.id in pendingDeletions }
+            val pending = repository.getPendingChatMessages(userId).filterNot { it.first in pendingDeletions }
             val newestPending = pending.maxByOrNull { it.second.timestamp }
             val latestRemote = sessions.firstOrNull()
             val selectedSessionId = if (
@@ -488,9 +490,12 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 )
             }
             retryPendingChatHistorySync(userId)
+            retryPendingChatDeletions(userId)
         } catch (e: Exception) {
             loadedChatUserId = null
-            val pending = runCatching { repository.getPendingChatMessages(userId) }.getOrDefault(emptyList())
+            val pending = runCatching { repository.getPendingChatMessages(userId) }
+                .getOrDefault(emptyList())
+                .filterNot { it.first in pendingDeletions }
             val pendingSession = pending.maxByOrNull { it.second.timestamp }?.first
             val localMessages = pendingSession?.let { repository.getLocalChatMessages(userId, it) }.orEmpty()
             if (pendingSession != null) activeChatSessionId = pendingSession
@@ -530,6 +535,10 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         val userId = activeUserId.value
         if (userId.isBlank() || sessionId.isBlank() || _uiState.value.isChatLoading) return
         viewModelScope.launch {
+            if (sessionId in deletingChatSessionIds || repository.isChatSessionDeletionPending(userId, sessionId)) {
+                _uiState.update { it.copy(notificationMessage = "This chat is being deleted.") }
+                return@launch
+            }
             runCatching {
                 val remote = firestoreSyncManager.getChatMessages(userId, sessionId)
                 val local = repository.getLocalChatMessages(userId, sessionId)
@@ -544,6 +553,47 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 .onFailure {
                     _uiState.update { it.copy(notificationMessage = "Could not open this chat. Check your connection and retry.") }
                 }
+        }
+    }
+
+    fun deleteChatSession(sessionId: String) {
+        val userId = activeUserId.value
+        if (userId.isBlank() || sessionId.isBlank() || !deletingChatSessionIds.add(sessionId)) return
+        _uiState.update { it.copy(deletingChatSessionId = sessionId) }
+        viewModelScope.launch {
+            try {
+                // Persist a tombstone and remove local messages first so the UI never
+                // waits on Firestore. The tombstone also prevents a later sync from
+                // recreating this session while its cloud deletion is queued.
+                repository.queueChatSessionDeletion(userId, sessionId)
+                val wasActive = _uiState.value.activeChatSessionId == sessionId
+                val replacementSessionId = if (wasActive) UUID.randomUUID().toString() else activeChatSessionId
+                activeChatSessionId = replacementSessionId
+                _uiState.update { state ->
+                    state.copy(
+                        chatSessions = state.chatSessions.filterNot { it.id == sessionId },
+                        chatMessages = if (wasActive) listOf(welcomeChatMessage()) else state.chatMessages,
+                        activeChatSessionId = replacementSessionId,
+                        deletingChatSessionId = null,
+                        notificationMessage = "Chat removed from this phone. Cloud deletion will retry automatically if needed."
+                    )
+                }
+                retryPendingChatDeletions(userId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                deletingChatSessionIds.remove(sessionId)
+                _uiState.update {
+                    it.copy(
+                        deletingChatSessionId = null,
+                        notificationMessage = "Could not remove this chat from this phone. Please try again."
+                    )
+                }
+            } finally {
+                _uiState.update { state ->
+                    if (state.deletingChatSessionId == sessionId) state.copy(deletingChatSessionId = null) else state
+                }
+            }
         }
     }
 
@@ -973,15 +1023,27 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private suspend fun syncChatMessageBestEffort(userId: String, sessionId: String, message: ChatMessage) {
+        if (sessionId in deletingChatSessionIds) return
         _uiState.update { state ->
             state.copy(chatMessages = state.chatMessages.map { current ->
                 if (current.id == message.id) current.copy(syncStatus = ChatSyncStatus.PENDING) else current
             })
         }
         try {
+            if (repository.isChatSessionDeletionPending(userId, sessionId)) return
             repository.saveChatMessageLocally(userId, sessionId, message, ChatSyncStatus.PENDING)
-            withTimeout(20_000L) {
-                chatHistorySyncMutex.withLock { persistChatMessage(userId, sessionId, message) }
+            val syncedToCloud = withTimeout(20_000L) {
+                chatHistorySyncMutex.withLock {
+                    if (sessionId in deletingChatSessionIds || repository.isChatSessionDeletionPending(userId, sessionId)) false
+                    else {
+                        persistChatMessage(userId, sessionId, message)
+                        true
+                    }
+                }
+            }
+            if (!syncedToCloud) {
+                repository.deleteLocalChatMessages(userId, sessionId)
+                return
             }
             repository.setChatMessageSyncStatus(userId, message.id, ChatSyncStatus.SYNCED)
             updateChatMessageSyncStatus(message.id, ChatSyncStatus.SYNCED)
@@ -1071,14 +1133,66 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         if (userId.isBlank() || pendingChatSyncJob?.isActive == true) return
         pendingChatSyncJob = viewModelScope.launch {
             try {
+                val deleting = runCatching { repository.getPendingChatSessionDeletions(userId).toSet() }
+                    .getOrDefault(emptySet())
                 runCatching { repository.getPendingChatMessages(userId) }
                     .getOrDefault(emptyList())
+                    .filterNot { it.first in deleting }
                     .take(8)
                     .forEach { (sessionId, message) ->
                         syncChatMessageBestEffort(userId, sessionId, message)
                     }
             } finally {
                 pendingChatSyncJob = null
+            }
+        }
+    }
+
+    private fun retryPendingChatDeletions(userId: String) {
+        if (userId.isBlank()) return
+        viewModelScope.launch {
+            val sessionIds = runCatching { repository.getPendingChatSessionDeletions(userId) }
+                .getOrDefault(emptyList())
+            sessionIds.forEach { sessionId ->
+                deletingChatSessionIds.add(sessionId)
+                val jobKey = "$userId::$sessionId"
+                if (!pendingChatDeletionJobs.add(jobKey)) return@forEach
+                viewModelScope.launch {
+                    try {
+                        withTimeout(15_000L) {
+                            chatHistorySyncMutex.withLock {
+                                if (!repository.isChatSessionDeletionPending(userId, sessionId)) return@withLock
+                                firestoreSyncManager.deleteChatSession(userId, sessionId)
+                                repository.completeChatSessionDeletion(userId, sessionId)
+                            }
+                        }
+                        Log.i("HealthMindAI", "Queued chat deletion synced to Firestore.")
+                    } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                        Log.w("HealthMindAI", "Chat deletion remains queued while Firestore is slow or offline.")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val firestoreCode = generateSequence<Throwable>(e) { it.cause }
+                            .filterIsInstance<FirebaseFirestoreException>()
+                            .firstOrNull()?.code
+                        Log.w("HealthMindAI", "Queued chat deletion failed (${e.javaClass.simpleName}, code=$firestoreCode).")
+                        if (activeUserId.value == userId && (
+                                firestoreCode == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                                    firestoreCode == FirebaseFirestoreException.Code.UNAUTHENTICATED
+                                )
+                        ) {
+                            _uiState.update {
+                                it.copy(notificationMessage = if (firestoreCode == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                                    "The chat is removed from this phone, but Firebase denied cloud deletion. Check Firestore rules."
+                                } else {
+                                    "The chat is removed from this phone. Sign in again to finish cloud deletion."
+                                })
+                            }
+                        }
+                    } finally {
+                        pendingChatDeletionJobs.remove(jobKey)
+                    }
+                }
             }
         }
     }
@@ -1151,32 +1265,44 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    // Generate Health Report
+    // Generate an AI narrative from the selected local measurement period.
     fun generateReport(type: String) {
+        if (_uiState.value.isGeneratingReport) return
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true) }
-            delay(600L)
-
-            val records = _uiState.value.records
-            if (records.size < 3) {
+            _uiState.update { it.copy(isGeneratingReport = true, notificationMessage = null) }
+            try {
+                val stepSource = when (stepCounterBridge.activeSource.value) {
+                    StepCounterSensorBridge.StepDataSource.HEALTH_CONNECT -> "Health Connect"
+                    StepCounterSensorBridge.StepDataSource.DEVICE_SENSOR -> "phone step sensor"
+                    StepCounterSensorBridge.StepDataSource.NONE -> "no live step source"
+                }
+                val report = aiEngine.generateHealthReport(
+                    type = type,
+                    records = _uiState.value.records,
+                    currentDailyStepTotal = _dailyStepTotal.value,
+                    stepSource = stepSource
+                )
                 _uiState.update {
                     it.copy(
-                        isLoading = false,
-                        notificationMessage = "Insufficient data for a reliable $type report. Please connect Health Connect or record your daily biometrics."
+                        generatedReport = report,
+                        notificationMessage = "Generated the ${type.lowercase(Locale.ROOT)} AI health report."
                     )
                 }
-                return@launch
-            }
-
-            val baselinesList = _uiState.value.baselines.values.toList()
-            val trends = _uiState.value.whatChanged
-            val report = aiEngine.generateHealthReport(type, baselinesList, trends)
-            _uiState.update {
-                it.copy(
-                    generatedReport = report,
-                    isLoading = false,
-                    notificationMessage = "Generated $type Health Intelligence Report."
-                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    val message = e.message.orEmpty()
+                    it.copy(
+                        notificationMessage = if (message.startsWith("There are no recorded measurements")) {
+                            "No measurements are available in this period yet. Sync Health Connect or log a reading, then try again."
+                        } else {
+                            "Could not generate the report. ${aiFailureMessage(e)}"
+                        }
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isGeneratingReport = false) }
             }
         }
     }

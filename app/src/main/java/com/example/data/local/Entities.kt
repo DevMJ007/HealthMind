@@ -77,3 +77,10 @@ data class ChatMessageEntity(
     val timestamp: Long,
     val syncStatus: String
 )
+
+@Entity(tableName = "pending_chat_deletions", primaryKeys = ["userId", "sessionId"])
+data class PendingChatDeletionEntity(
+    val userId: String,
+    val sessionId: String,
+    val requestedAt: Long
+)

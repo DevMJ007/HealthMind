@@ -109,6 +109,21 @@ interface ChatMessageDao {
 
     @Query("UPDATE chat_messages SET syncStatus = :syncStatus WHERE userId = :userId AND id = :messageId")
     suspend fun setSyncStatus(userId: String, messageId: String, syncStatus: String)
+
+    @Query("DELETE FROM chat_messages WHERE userId = :userId AND sessionId = :sessionId")
+    suspend fun deleteSession(userId: String, sessionId: String)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun queueSessionDeletion(deletion: PendingChatDeletionEntity)
+
+    @Query("SELECT sessionId FROM pending_chat_deletions WHERE userId = :userId")
+    suspend fun getPendingSessionDeletions(userId: String): List<String>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM pending_chat_deletions WHERE userId = :userId AND sessionId = :sessionId)")
+    suspend fun isSessionDeletionPending(userId: String, sessionId: String): Boolean
+
+    @Query("DELETE FROM pending_chat_deletions WHERE userId = :userId AND sessionId = :sessionId")
+    suspend fun completeSessionDeletion(userId: String, sessionId: String)
 }
 
 @Database(
@@ -117,9 +132,10 @@ interface ChatMessageDao {
         EmergencyContactEntity::class,
         SosHistoryEntity::class,
         HealthDocumentEntity::class,
-        ChatMessageEntity::class
+        ChatMessageEntity::class,
+        PendingChatDeletionEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -153,6 +169,16 @@ abstract class AppDatabase : RoomDatabase() {
                         "syncStatus TEXT NOT NULL, PRIMARY KEY(id))"
                 )
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_chat_messages_userId_sessionId_timestamp ON chat_messages(userId, sessionId, timestamp)")
+            }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS pending_chat_deletions (" +
+                        "userId TEXT NOT NULL, sessionId TEXT NOT NULL, requestedAt INTEGER NOT NULL, " +
+                        "PRIMARY KEY(userId, sessionId))"
+                )
             }
         }
     }

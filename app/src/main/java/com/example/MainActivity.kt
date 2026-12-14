@@ -130,13 +130,12 @@ fun HealthMindApp(
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    LaunchedEffect(authState) {
-        if (authState is AuthState.Authenticated) {
-            viewModel.maybeAutoSyncOnLaunch()
+        // This effect can be installed after Activity.onResume when auth/onboarding finishes.
+        // Lifecycle observers do not replay the already-delivered ON_RESUME event.
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            viewModel.onAppForegrounded()
         }
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(viewModel, context) {

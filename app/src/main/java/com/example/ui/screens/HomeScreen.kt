@@ -51,12 +51,6 @@ fun HomeScreen(
     val stepDataSource by viewModel.stepDataSource.collectAsState()
     val stepLastUpdate by viewModel.stepLastUpdateTime.collectAsState()
     val goals by viewModel.goals.collectAsState()
-    val autoSyncEnabled by viewModel.autoSync.collectAsState()
-
-    LaunchedEffect(viewModel, autoSyncEnabled) {
-        if (autoSyncEnabled) viewModel.syncHealthConnectNow(showNotifications = false)
-    }
-
     val currentUserName = (authState as? AuthState.Authenticated)?.user?.displayName ?: "there"
     val isConnected = healthConnectState == HealthConnectConnectionState.CONNECTED
 

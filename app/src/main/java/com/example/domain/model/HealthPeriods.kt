@@ -50,7 +50,11 @@ data class HealthPeriodRange(
         val endLabel = currentDate.format(formatter)
         return when (period) {
             HealthPeriod.DAY -> "Today · $endLabel"
-            HealthPeriod.WEEK -> "This week · ${startDate.format(formatter)}–$endLabel"
+            HealthPeriod.WEEK -> if (startDate == currentDate) {
+                "This week · $endLabel"
+            } else {
+                "This week · ${startDate.format(formatter)}–$endLabel"
+            }
             HealthPeriod.MONTH -> "This month · ${startDate.format(formatter)}–$endLabel"
         }
     }

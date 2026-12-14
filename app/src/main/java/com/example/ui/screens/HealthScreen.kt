@@ -5,8 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -26,15 +26,22 @@ import androidx.compose.ui.unit.sp
 import com.example.domain.model.*
 import com.example.healthconnect.HealthConnectConnectionState
 import com.example.ui.HealthMindViewModel
+import com.example.ui.rememberCurrentLocalDate
 import com.example.ui.components.*
 import com.example.ui.theme.*
 import java.text.SimpleDateFormat
 import java.time.Instant
-import java.time.LocalDate
 import java.time.ZoneId
 import java.util.*
 
-@OptIn(ExperimentalLayoutApi::class)
+private fun HealthCategory.displayLabel(): String = when (this) {
+    HealthCategory.ACTIVITY -> "Activity"
+    HealthCategory.VITALS -> "Vitals"
+    HealthCategory.SLEEP -> "Sleep"
+    HealthCategory.BODY -> "Body"
+    HealthCategory.LIFESTYLE -> "Lifestyle"
+}
+
 @Composable
 fun HealthScreen(
     viewModel: HealthMindViewModel,
@@ -45,11 +52,13 @@ fun HealthScreen(
     var activeMetric by remember {
         mutableStateOf(uiState.selectedMetricForDetail ?: HealthMetricType.STEPS)
     }
+    var selectedCategory by remember { mutableStateOf(activeMetric.category) }
 
     // Keep active metric in sync if opened from HomeScreen
     LaunchedEffect(uiState.selectedMetricForDetail) {
         uiState.selectedMetricForDetail?.let {
             activeMetric = it
+            selectedCategory = it.category
         }
     }
 
@@ -57,10 +66,10 @@ fun HealthScreen(
     var chartPoints by remember { mutableStateOf<List<Pair<Long, Double>>>(emptyList()) }
     var hasHealthHistoryAccess by remember { mutableStateOf(false) }
     val syncState = uiState.syncState
-    val localZone = remember { ZoneId.systemDefault() }
-    val today = LocalDate.now(localZone)
+    val today = rememberCurrentLocalDate()
+    val localZone = ZoneId.systemDefault()
 
-    LaunchedEffect(activeMetric, selectedTimeframeDays, uiState.records) {
+    LaunchedEffect(activeMetric, selectedTimeframeDays, uiState.records, today) {
         chartPoints = viewModel.repository.getHistoricalDataForChart(activeMetric, selectedTimeframeDays)
     }
     LaunchedEffect(viewModel, syncState.lastSyncTime, syncState.status) {
@@ -155,23 +164,91 @@ fun HealthScreen(
                 SmartwatchConnectionCard(viewModel = viewModel)
             }
 
-            // Wrap metric choices on narrow devices instead of clipping the last chips.
+            // Let users narrow the metric list by category, then horizontally browse that group.
             item {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = WarmSurface),
+                    shape = RoundedCornerShape(18.dp),
+                    border = CardDefaults.outlinedCardBorder(),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    HealthMetricType.values().forEach { type ->
-                        FilterChip(
-                            selected = activeMetric == type,
-                            onClick = { activeMetric = type },
-                            label = { Text(type.displayName) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = PrimaryTerracotta,
-                                selectedLabelColor = WarmSurface
+                    Column(
+                        modifier = Modifier.padding(vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 14.dp)) {
+                            Text(
+                                text = "Browse metrics",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = TextPrimary
                             )
+                            Text(
+                                text = "Choose a category, then select a metric",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            HealthCategory.values().forEach { category ->
+                                val selected = selectedCategory == category
+                                Surface(
+                                    onClick = {
+                                        selectedCategory = category
+                                        HealthMetricType.values().firstOrNull { it.category == category }?.let {
+                                            activeMetric = it
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                                    shape = RoundedCornerShape(11.dp),
+                                    color = if (selected) PrimaryTerracotta else WarmSurfaceVariant,
+                                    border = androidx.compose.foundation.BorderStroke(
+                                        1.dp,
+                                        if (selected) PrimaryTerracotta else WarmBorder
+                                    )
+                                ) {
+                                    Box(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 10.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = category.displayLabel(),
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 11.sp
+                                            ),
+                                            color = if (selected) WarmSurface else TextSecondary,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = 14.dp),
+                            color = WarmBorder
                         )
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(HealthMetricType.values().filter { it.category == selectedCategory }) { type ->
+                                FilterChip(
+                                    selected = activeMetric == type,
+                                    onClick = { activeMetric = type },
+                                    label = { Text(type.displayName) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = PrimaryLight.copy(alpha = 0.5f),
+                                        selectedLabelColor = PrimaryTerracotta,
+                                        containerColor = WarmSurface,
+                                        labelColor = TextPrimary
+                                    )
+                                )
+                            }
+                        }
                     }
                 }
             }

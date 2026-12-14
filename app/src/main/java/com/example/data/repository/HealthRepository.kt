@@ -11,6 +11,7 @@ import com.example.data.local.ChatMessageEntity
 import com.example.data.local.EmergencyContactEntity
 import com.example.data.local.HealthDocumentEntity
 import com.example.data.local.HealthRecordEntity
+import com.example.data.local.PendingChatDeletionEntity
 import com.example.data.local.SosHistoryEntity
 import com.example.domain.model.*
 import com.example.firebase.FirestoreSyncManager
@@ -60,7 +61,7 @@ class HealthRepository(private val context: Context) {
             context.applicationContext,
             AppDatabase::class.java,
             "healthmind_database.db"
-        ).addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3).build()
+        ).addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4).build()
     }
 
     private val recordDao = db.healthRecordDao()
@@ -263,6 +264,32 @@ class HealthRepository(private val context: Context) {
                 )
             }
         }
+
+    suspend fun queueChatSessionDeletion(userId: String, sessionId: String) = withContext(Dispatchers.IO) {
+        require(userId.isNotBlank() && sessionId.isNotBlank())
+        db.withTransaction {
+            db.chatMessageDao().queueSessionDeletion(
+                PendingChatDeletionEntity(userId, sessionId, System.currentTimeMillis())
+            )
+            db.chatMessageDao().deleteSession(userId, sessionId)
+        }
+    }
+
+    suspend fun getPendingChatSessionDeletions(userId: String): List<String> = withContext(Dispatchers.IO) {
+        db.chatMessageDao().getPendingSessionDeletions(userId)
+    }
+
+    suspend fun isChatSessionDeletionPending(userId: String, sessionId: String): Boolean = withContext(Dispatchers.IO) {
+        db.chatMessageDao().isSessionDeletionPending(userId, sessionId)
+    }
+
+    suspend fun completeChatSessionDeletion(userId: String, sessionId: String) = withContext(Dispatchers.IO) {
+        db.chatMessageDao().completeSessionDeletion(userId, sessionId)
+    }
+
+    suspend fun deleteLocalChatMessages(userId: String, sessionId: String) = withContext(Dispatchers.IO) {
+        db.chatMessageDao().deleteSession(userId, sessionId)
+    }
 
     suspend fun addDocument(doc: HealthDocumentEntity) = withContext(Dispatchers.IO) {
         docDao.insertDocument(doc.copy(userId = currentUserId()))

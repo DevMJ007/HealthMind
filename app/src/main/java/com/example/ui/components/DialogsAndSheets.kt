@@ -60,7 +60,11 @@ fun ManualDataEntryDialog(
         HealthMetricType.BLOOD_PRESSURE,
         HealthMetricType.BLOOD_GLUCOSE,
         HealthMetricType.HEART_RATE,
-        HealthMetricType.WEIGHT
+        HealthMetricType.WEIGHT,
+        HealthMetricType.SPO2,
+        HealthMetricType.CALORIES,
+        HealthMetricType.BODY_TEMP,
+        HealthMetricType.HYDRATION
     )
 
     Dialog(

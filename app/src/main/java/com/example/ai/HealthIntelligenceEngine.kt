@@ -14,12 +14,12 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.text.SimpleDateFormat
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.temporal.ChronoUnit
 import java.util.*
-import kotlin.math.abs
 
 data class MedicalKnowledgeArticle(
     val id: String,
@@ -163,6 +163,13 @@ class HealthIntelligenceEngine {
             .generativeModel(
                 modelName = "gemini-3.5-flash-lite",
                 generationConfig = generationConfig { maxOutputTokens = 320 }
+            )
+    }
+    private val reportModel by lazy {
+        Firebase.ai(backend = GenerativeBackend.googleAI())
+            .generativeModel(
+                modelName = "gemini-3.5-flash-lite",
+                generationConfig = generationConfig { maxOutputTokens = 1000 }
             )
     }
 
@@ -382,83 +389,257 @@ ${extractedText?.let { "\nActual text extracted from the selected document:\n$it
         return lines.joinToString("\n")
     }
 
-    // Generator for full clinical health reports
+    private data class ReportPeriodSummary(
+        val json: JSONObject,
+        val descriptions: List<String>,
+        val daysWithData: Int,
+        val metricCount: Int
+    )
+
+    /** Generates report wording from compact, locally aggregated records; raw measurement history is not sent. */
+    suspend fun generateHealthReport(
+        type: String,
+        records: List<HealthRecord>,
+        currentDailyStepTotal: Long,
+        stepSource: String
+    ): HealthReport = withContext(Dispatchers.IO) {
+        val period = when (type.lowercase(Locale.ROOT)) {
+            "daily", "day" -> HealthPeriod.DAY
+            "monthly", "month" -> HealthPeriod.MONTH
+            else -> HealthPeriod.WEEK
+        }
+        val current = HealthPeriods.current(period, ZonedDateTime.now())
+        val previousStartDate = when (period) {
+            HealthPeriod.DAY -> current.startDate.minusDays(1)
+            HealthPeriod.WEEK -> current.startDate.minusDays(7)
+            HealthPeriod.MONTH -> current.startDate.minusMonths(1)
+        }
+        val previousStart = previousStartDate.atStartOfDay(current.zone).toInstant()
+        val previousDays = minOf(current.elapsedDays, previousStartDate.lengthOfMonth().toLong())
+        val previousEndDate = previousStartDate.plusDays(previousDays - 1L)
+        val previousEndExclusive = previousEndDate.plusDays(1).atStartOfDay(current.zone).toInstant()
+        val previous = summarizeReportPeriod(
+            records = records,
+            start = previousStart,
+            endExclusive = previousEndExclusive,
+            zone = current.zone,
+            windowStartDate = previousStartDate,
+            windowEndDate = previousEndDate
+        )
+        val useLiveSteps = currentDailyStepTotal > 0L
+        val currentSummary = summarizeReportPeriod(
+            records = records,
+            start = current.start,
+            endExclusive = current.endExclusive,
+            zone = current.zone,
+            windowStartDate = current.startDate,
+            windowEndDate = current.currentDate,
+            liveSteps = currentDailyStepTotal.takeIf { useLiveSteps },
+            liveStepSource = stepSource
+        )
+        if (currentSummary.metricCount == 0) {
+            throw IllegalStateException("There are no recorded measurements in the selected ${type.lowercase(Locale.ROOT)} period yet.")
+        }
+
+        val promptData = JSONObject()
+            .put("period", type)
+            .put("dateRange", current.displayLabel())
+            .put("currentPeriod", currentSummary.json)
+            .put("previousComparablePeriod", previous.json)
+            .toString()
+        val prompt = """
+You are HealthMind AI, writing a short, clear wellness report from the data below.
+Use only the supplied aggregate measurements. Do not invent readings, dates, diagnoses, causes, medical references, or normal/abnormal labels. A comparison is allowed only when the same metric has data in both periods. If there is too little data, say so plainly. Distinguish measured facts from general suggestions. Offer only practical, low-risk wellness habits; do not recommend changing medication or treatment. This is not a diagnosis.
+Compare periods only when their calendarDays values match; the current week/month may be a partial period. State when comparison is unavailable.
+
+Return exactly one JSON object, with no Markdown or text outside it:
+{"summary":"2-4 concise sentences","positiveChanges":["evidence-based observation or explain that no improvement can be confirmed"],"changesToMonitor":["measured change or a clear data gap; do not imply danger"],"actionSteps":["one or more practical next steps"]}
+
+Keep each list to at most 4 short items. Never call measurements healthy, stable, or concerning unless the supplied data itself supports a comparison; do not treat absence of data as a good result.
+
+Report data:
+$promptData
+        """.trimIndent()
+
+        val response = withTimeout(60_000L) { reportModel.generateContent(prompt) }
+        val responseText = response.text?.trim().orEmpty()
+        val jsonStart = responseText.indexOf('{')
+        val jsonEnd = responseText.lastIndexOf('}')
+        if (jsonStart < 0 || jsonEnd < jsonStart) {
+            throw IllegalStateException("The AI service returned an unreadable report. Please retry.")
+        }
+        val generated = runCatching { JSONObject(responseText.substring(jsonStart, jsonEnd + 1)) }
+            .getOrElse { throw IllegalStateException("The AI service returned an unreadable report. Please retry.", it) }
+        val positive = generated.stringList("positiveChanges")
+            .ifEmpty { listOf("No improvement can be confirmed from the available period data.") }
+        val monitor = generated.stringList("changesToMonitor")
+            .ifEmpty { listOf("Continue recording readings to make period comparisons more reliable.") }
+        val actions = generated.stringList("actionSteps")
+            .ifEmpty { listOf("Keep recording measurements consistently and review them with a healthcare professional if you have concerns.") }
+        val dataCoverage = when {
+            currentSummary.daysWithData >= 14 && currentSummary.metricCount >= 3 -> "Broad data coverage"
+            currentSummary.daysWithData >= 5 && currentSummary.metricCount >= 2 -> "Moderate data coverage"
+            else -> "Limited data coverage"
+        }
+        HealthReport(
+            id = UUID.randomUUID().toString(),
+            type = type,
+            dateRange = current.displayLabel(),
+            summary = generated.optString("summary").trim().ifBlank {
+                "This report summarizes the measurements available for ${current.displayLabel()}. More consistent records will make future comparisons more useful."
+            }.take(900),
+            positiveChanges = positive,
+            changesToMonitor = monitor,
+            confidenceLevel = dataCoverage,
+            supportingData = currentSummary.descriptions.joinToString("\n").ifBlank { "No measurements were available in this period." },
+            evidenceSources = emptyList(),
+            limitations = "AI-generated summary of locally aggregated records for the selected period. It does not diagnose conditions, and no external clinical sources were retrieved. Wearable and home measurements can be incomplete or imprecise.",
+            actionSteps = actions
+        )
+    }
+
+    private fun JSONObject.stringList(key: String): List<String> {
+        val array = optJSONArray(key) ?: return emptyList()
+        return buildList {
+            for (index in 0 until minOf(array.length(), 4)) {
+                array.optString(index).trim().takeIf { it.isNotBlank() }?.let { add(it.take(260)) }
+            }
+        }
+    }
+
+    private fun summarizeReportPeriod(
+        records: List<HealthRecord>,
+        start: Instant,
+        endExclusive: Instant,
+        zone: ZoneId,
+        windowStartDate: LocalDate,
+        windowEndDate: LocalDate,
+        liveSteps: Long? = null,
+        liveStepSource: String = ""
+    ): ReportPeriodSummary {
+        val periodRecords = records.asSequence()
+            .filter { it.timestamp >= start.toEpochMilli() && it.timestamp < endExclusive.toEpochMilli() }
+            .filter { it.source != DataSource.DOCUMENT_EXTRACTION && it.value.isFinite() && it.value >= 0.0 }
+            .toList()
+        val jsonMetrics = JSONArray()
+        val descriptions = mutableListOf<String>()
+        val recordedDates = periodRecords.map { Instant.ofEpochMilli(it.timestamp).atZone(zone).toLocalDate() }.toMutableSet()
+        var metricCount = 0
+
+        val grouped = periodRecords.groupBy { it.type }.toMutableMap()
+        if (liveSteps != null && HealthMetricType.STEPS !in grouped) {
+            grouped[HealthMetricType.STEPS] = emptyList()
+        }
+        grouped.toSortedMap(compareBy<HealthMetricType> { it.displayName }).forEach { (type, typedRecords) ->
+            if (type == HealthMetricType.STEPS) {
+                val dailySteps = dailyStepTotalsByDate(typedRecords, zone).toMutableMap()
+                if (liveSteps != null) dailySteps[LocalDate.now(zone)] = liveSteps
+                if (dailySteps.isEmpty()) return@forEach
+                val values = dailySteps.values.map(Long::toDouble)
+                val json = JSONObject()
+                    .put("metric", type.displayName)
+                    .put("statistic", "daily total")
+                    .put("days", dailySteps.size)
+                    .put("readings", dailySteps.size)
+                    .put("average", values.average())
+                    .put("minimum", values.minOrNull())
+                    .put("maximum", values.maxOrNull())
+                    .put("unit", type.unit)
+                if (liveSteps != null) json.put("todaySource", liveStepSource)
+                jsonMetrics.put(json)
+                descriptions += "${type.displayName}: average ${formatStepNumber(values.average())} ${type.unit}/day across ${dailySteps.size} day(s), range ${formatStepNumber(values.minOrNull() ?: 0.0)}–${formatStepNumber(values.maxOrNull() ?: 0.0)}."
+                if (liveSteps != null) descriptions += "Today's step total is from $liveStepSource."
+                metricCount++
+                return@forEach
+            }
+
+            val valid = typedRecords.filter { it.secondaryValue == null || it.secondaryValue.isFinite() && it.secondaryValue >= 0.0 }
+            if (valid.isEmpty()) return@forEach
+            val values = valid.map { it.value }
+            val latest = valid.maxByOrNull { it.timestamp } ?: return@forEach
+            val json = JSONObject()
+                .put("metric", type.displayName)
+                .put("statistic", "measurement")
+                .put("readings", valid.size)
+                .put("days", valid.map { Instant.ofEpochMilli(it.timestamp).atZone(zone).toLocalDate() }.distinct().size)
+                .put("average", values.average())
+                .put("minimum", values.minOrNull())
+                .put("maximum", values.maxOrNull())
+                .put("latest", latest.value)
+                .put("latestDate", Instant.ofEpochMilli(latest.timestamp).atZone(zone).toLocalDate().toString())
+                .put("unit", latest.unit)
+            val secondaryValues = valid.mapNotNull { it.secondaryValue }
+            if (secondaryValues.isNotEmpty()) {
+                json.put("secondaryAverage", secondaryValues.average())
+                    .put("secondaryUnit", latest.unit)
+                if (type == HealthMetricType.BLOOD_PRESSURE) {
+                    json.put("primaryLabel", "systolic")
+                        .put("secondaryLabel", "diastolic")
+                }
+            }
+            jsonMetrics.put(json)
+            val secondaryText = when {
+                secondaryValues.isEmpty() -> ""
+                type == HealthMetricType.BLOOD_PRESSURE -> ", average diastolic ${formatReportNumber(secondaryValues.average())} ${latest.unit}"
+                else -> ", average paired reading ${formatReportNumber(secondaryValues.average())} ${latest.unit}"
+            }
+            val primaryLabel = if (type == HealthMetricType.BLOOD_PRESSURE) "average systolic" else "average"
+            descriptions += "${type.displayName}: $primaryLabel ${formatReportNumber(values.average())} ${latest.unit}, ${valid.size} reading(s) across ${json.getInt("days")} day(s), range ${formatReportNumber(values.minOrNull() ?: 0.0)}–${formatReportNumber(values.maxOrNull() ?: 0.0)}$secondaryText."
+            metricCount++
+        }
+
+        if (liveSteps != null) recordedDates += LocalDate.now(zone)
+        val summary = JSONObject()
+            .put("windowStart", windowStartDate.toString())
+            .put("windowEnd", windowEndDate.toString())
+            .put("calendarDays", ChronoUnit.DAYS.between(windowStartDate, windowEndDate).coerceAtLeast(0L) + 1L)
+            .put("records", periodRecords.size + if (liveSteps != null && periodRecords.none { it.type == HealthMetricType.STEPS }) 1 else 0)
+            .put("daysWithData", recordedDates.size)
+            .put("metrics", jsonMetrics)
+        return ReportPeriodSummary(summary, descriptions, recordedDates.size, metricCount)
+    }
+
+    private fun formatReportNumber(value: Double): String =
+        if (value.isFinite()) String.format(Locale.US, "%.1f", value) else "0"
+
+    private fun formatStepNumber(value: Double): String =
+        if (value.isFinite()) String.format(Locale.US, "%,.0f", value) else "0"
+
+    /** Compatibility helper for existing local unit coverage; the app uses the AI, record-backed overload above. */
+    @Deprecated("Use the suspend record-backed report generator in the app.")
     fun generateHealthReport(
-        type: String, // "Daily", "Weekly", "Monthly"
+        type: String,
         baselines: List<PersonalBaseline>,
         whatChanged: List<MetricTrend>
     ): HealthReport {
-        val dateFormat = SimpleDateFormat("MMM d, yyyy", Locale.US)
-        val today = dateFormat.format(Date())
-        val range = if (type == "Daily") "Today ($today)" else if (type == "Weekly") "Past 7 Days (Ending $today)" else "Past 30 Days (Ending $today)"
-
-        val positive = mutableListOf<String>()
-        val monitor = mutableListOf<String>()
-
-        whatChanged.forEach { trend ->
-            when (trend.status) {
-                MetricStatus.IMPROVING -> positive.add("${trend.metricType.displayName} improved by ${String.format(Locale.US, "%.1f", abs(trend.changePercentage))}% vs prior period.")
-                MetricStatus.NEEDS_ATTENTION -> monitor.add("${trend.metricType.displayName} shifted by ${String.format(Locale.US, "%.1f", abs(trend.changePercentage))}%; observe for continuous deviation.")
-                MetricStatus.CHANGING -> monitor.add("${trend.metricType.displayName} showing moderate fluctuation (${String.format(Locale.US, "%.1f", trend.changePercentage)}%).")
-                else -> positive.add("${trend.metricType.displayName} maintains healthy baseline stability.")
+        val range = HealthPeriods.current(
+            when (type.lowercase(Locale.ROOT)) {
+                "daily" -> HealthPeriod.DAY
+                "monthly" -> HealthPeriod.MONTH
+                else -> HealthPeriod.WEEK
             }
-        }
-
-        if (positive.isEmpty()) {
-            positive.add("Overall vital signs remain within expected historical limits.")
-        }
-        if (monitor.isEmpty()) {
-            monitor.add("No critical deviations observed across primary biometric channels.")
-        }
-
-        val supportingData = baselines.take(4).joinToString(", ") {
-            "${it.metricType.displayName}: ${String.format(Locale.US, "%.1f", it.averageValue)} ${it.metricType.unit}"
-        }
-
-        val confidenceLabel = when {
-            baselines.size >= 5 -> "High data coverage"
-            baselines.size >= 3 -> "Moderate data coverage"
-            else -> "Limited data coverage"
-        }
-
-        val summary = if (baselines.isEmpty()) {
-            "No personal baselines were available for this $type period. The report lists your recorded metric trends only; connect Health Connect or log more biometrics for a fuller picture."
-        } else {
-            "HealthMind AI evaluated $type trends across ${baselines.size} personal baselines built from your recorded Health Connect and manual entries. " +
-                "${positive.size} metric(s) look stable or improving; ${monitor.size} need monitoring."
-        }
-
-        val derivedSteps = baselines.firstOrNull { it.metricType == HealthMetricType.STEPS }
-        val derivedSleep = baselines.firstOrNull { it.metricType == HealthMetricType.SLEEP }
-        val derivedBp = baselines.firstOrNull { it.metricType == HealthMetricType.BLOOD_PRESSURE }
-
-        val actionSteps = buildList {
-            derivedSteps?.let {
-                add("Your typical day is ${String.format(Locale.US, "%,.0f", it.averageValue)} steps. Aim to hold that level rather than spiking.")
-            }
-            derivedSleep?.let {
-                add("Your average sleep is ${String.format(Locale.US, "%.1f", it.averageValue)} h — keep a consistent sleep and wake time.")
-            }
-            derivedBp?.let {
-                add("Keep logging blood pressure at rest, same time of day, for reliable comparisons.")
-            }
-            if (isEmpty()) {
-                add("Connect Health Connect or log a few readings so reports can be based on your own data.")
-            }
-        }
-
+        ).displayLabel()
+        val positive = whatChanged.filter { it.status == MetricStatus.IMPROVING }
+            .map { it.summaryText }
+            .ifEmpty { listOf("No measured improvement can be confirmed from the supplied comparison data.") }
+        val monitor = whatChanged.filter { it.status == MetricStatus.CHANGING || it.status == MetricStatus.NEEDS_ATTENTION }
+            .map { it.summaryText }
+            .ifEmpty { listOf("No measured change was supplied for review.") }
+        val supporting = baselines.joinToString("\n") {
+            "${it.metricType.displayName}: ${formatReportNumber(it.averageValue)} ${it.metricType.unit} average from ${it.sampleCount} samples."
+        }.ifBlank { "No personal measurement baselines were supplied." }
         return HealthReport(
             id = UUID.randomUUID().toString(),
             type = type,
             dateRange = range,
-            summary = summary,
+            summary = "This local summary uses only the supplied baseline and comparison values. It does not include AI interpretation.",
             positiveChanges = positive,
             changesToMonitor = monitor,
-            confidenceLevel = confidenceLabel,
-            supportingData = supportingData,
+            confidenceLevel = if (baselines.size >= 3) "Moderate data coverage" else "Limited data coverage",
+            supportingData = supporting,
             evidenceSources = emptyList(),
-            limitations = "Observations are generated from consumer wearable and manual home records. Environmental factors and measurement intervals may influence variance.",
-            actionSteps = actionSteps
+            limitations = "Local compatibility summary only; no diagnosis or external clinical evidence is provided.",
+            actionSteps = listOf("Continue recording measurements consistently so future periods can be compared.")
         )
     }
 
