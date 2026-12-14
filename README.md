@@ -1,30 +1,43 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# HealthMind AI
 
-# Run and deploy your AI Studio app
+HealthMind AI is an Android health and wellness companion that brings personal health records, activity trends, AI-supported guidance, medical report insights, and emergency messaging together in one app.
 
-This contains everything you need to run your app locally.
+The app is designed to help people understand their own wellness information over time. It is an informational tool and does not diagnose conditions or replace professional medical care.
 
-View your app in AI Studio: https://ai.studio/apps/02c9eb44-5cb6-4ca0-a717-e4098e45b2af
+## What the project does
 
-## Run Locally
+- **Health dashboard and trends:** View activity and health metrics across daily, weekly, and monthly periods.
+- **Health data integration:** Read supported records from Android Health Connect when the user grants permission. Available data depends on the connected device and the apps that write to Health Connect.
+- **Manual health logging:** Add personal measurements and wellness entries to build a more complete health history.
+- **AI health assistant:** Ask general wellness questions and get responses informed by health information recorded in the app.
+- **Medical report insights:** Select a report or image for AI-assisted analysis and review extracted health information in the app.
+- **Emergency contacts and SOS:** Prepare an emergency alert with the user's location for SMS. The user reviews and sends the message in their SMS app.
+- **Personal health history:** Keep records and chat history available on the device, with account-based cloud sync where configured and connected.
 
-**Prerequisites:**  [Android Studio](https://developer.android.com/studio)
+## How it works
 
+The Android interface sends user actions to app state and repository layers. Health data can come from manual entries or Health Connect. The app stores data locally and synchronizes account data with Firebase when available. AI requests use Firebase AI Logic, while SOS uses Android location and messaging features.
 
-1. Open Android Studio
-2. Select **Open** and choose the directory containing this project
-3. Allow Android Studio to fix any incompatibilities as it imports the project.
-4. Run the app on an emulator or physical device
-5. If you have already published your app in AI Studio, please [request upload key reset](https://support.google.com/googleplay/android-developer/answer/9842756#zippy=%2Crequest-an-upload-key-reset) in Google Play Console.
+```mermaid
+flowchart LR
+    U[User] --> UI[Jetpack Compose screens]
+    UI --> VM[ViewModels]
+    VM --> R[Repositories and domain logic]
+    R --> DB[(Room local database)]
+    R <--> HC[Android Health Connect]
+    R <--> FB[Firebase Auth and Firestore]
+    VM --> AI[Firebase AI Logic]
+    VM --> SOS[Android location and SMS composer]
+```
 
-## Configure the free AI features
+## Technology
 
-HealthMind uses Firebase AI Logic with the Gemini Developer API. The Android app does not call Google AI Studio directly and does not need a Gemini API key in `.env`.
-
-1. In Firebase Console, open **AI Logic** and enable **Gemini Developer API** for the same Firebase project used by `app/google-services.json`. The `gemini-3.8-flash` model supports the Gemini Developer API free tier.
-2. Debug builds use Firebase App Check's debug provider. In the debug APK, open **Profile → App Check debug token**, tap **Generate / refresh token**, then copy and register it under **App Check → Apps → Manage debug tokens** in Firebase Console. Do not share or commit this token. Android Studio Logcat can also show it.
-3. For a production build, use the Play Integrity provider and register the production app in Firebase App Check. Do not distribute a debug APK as a production app.
-
-Firebase AI Logic requests use the Firebase project configuration and App Check. Putting a Google AI Studio key in `.env` does not configure this Firebase SDK.
+- **Platform:** Android
+- **Language:** Kotlin
+- **UI:** Jetpack Compose and Material 3
+- **Architecture:** MVVM with repositories, coroutines, and `StateFlow`
+- **Local storage:** Room
+- **Health records:** Android Health Connect
+- **Cloud services:** Firebase Authentication and Cloud Firestore
+- **AI:** Firebase AI Logic with Gemini
+- **Emergency features:** Android location services and SMS intents
