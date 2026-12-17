@@ -278,9 +278,10 @@ fun HealthMindApp(
                         viewModel = viewModel,
                         onBack = { activeCategoryDetail = null }
                     )
-                    "Nutrition", "Hydration" -> NutritionHydrationScreen(
+                    "Nutrition", "Hydration", "Calories" -> NutritionHydrationScreen(
                         viewModel = viewModel,
-                        onBack = { activeCategoryDetail = null }
+                        onBack = { activeCategoryDetail = null },
+                        initialTab = if (activeCategoryDetail == "Hydration") 1 else 0
                     )
                     "More" -> HealthScreen(
                         viewModel = viewModel,

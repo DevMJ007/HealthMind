@@ -11,6 +11,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -95,35 +96,73 @@ fun InsightsScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column {
-                        Text(
-                            text = "AI Health Reports",
-                            style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
-                            color = TextPrimary
-                        )
-                        Text(
-                            text = "Evidence-grounded intelligence & lab document extraction",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
-                        )
-                    }
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "AI Health Reports",
+                        style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
+                        color = TextPrimary
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = "Evidence-grounded insights and medical report analysis",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                }
+            }
 
-                    FilledTonalButton(
-                        onClick = { viewModel.setDocumentUploadOpen(true) },
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = PrimaryLight.copy(alpha = 0.25f),
-                            contentColor = PrimaryTerracotta
-                        ),
-                        modifier = Modifier.testTag("upload_report_button")
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { viewModel.setDocumentUploadOpen(true) }
+                        .testTag("upload_report_button"),
+                    colors = CardDefaults.cardColors(containerColor = WarmSurface),
+                    shape = RoundedCornerShape(18.dp),
+                    border = CardDefaults.outlinedCardBorder().copy(
+                        brush = Brush.linearGradient(listOf(WarmBorder, WarmBorder))
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 15.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Upload")
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(PrimaryLight.copy(alpha = 0.3f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Default.UploadFile,
+                                contentDescription = null,
+                                tint = PrimaryTerracotta,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Upload Medical Report",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = TextPrimary
+                            )
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Text(
+                                text = "PDF, image or document · extract health values",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
+                            )
+                        }
+                        Icon(
+                            Icons.Default.ArrowForward,
+                            contentDescription = "Choose a report",
+                            tint = PrimaryTerracotta,
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
                 }
             }
@@ -458,10 +497,27 @@ fun InsightsScreen(
                                     color = TextSecondary
                                 )
                                 Text(
-                                    text = if (doc.reviewStatus == "verified") "Reviewed values" else "Review pending",
+                                    text = when (doc.reviewStatus) {
+                                        "verified" -> "Reviewed values"
+                                        "analyzing" -> "AI analysis in progress"
+                                        "analysis_failed" -> "Analysis incomplete · saved on device"
+                                        else -> "Review pending"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (doc.reviewStatus == "verified") HealthSuccess else TextTertiary
+                                    color = when (doc.reviewStatus) {
+                                        "verified" -> HealthSuccess
+                                        "analysis_failed" -> PrimaryTerracotta
+                                        else -> TextTertiary
+                                    }
                                 )
+                                if (doc.reviewStatus == "pending_review") {
+                                    TextButton(
+                                        onClick = { viewModel.reviewSavedDocument(doc.id) },
+                                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("Review & add values", color = PrimaryTerracotta)
+                                    }
+                                }
                             }
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 IconButton(onClick = {

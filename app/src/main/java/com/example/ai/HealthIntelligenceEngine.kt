@@ -169,7 +169,7 @@ class HealthIntelligenceEngine {
         Firebase.ai(backend = GenerativeBackend.googleAI())
             .generativeModel(
                 modelName = "gemini-3.5-flash-lite",
-                generationConfig = generationConfig { maxOutputTokens = 1000 }
+                generationConfig = generationConfig { maxOutputTokens = 2048 }
             )
     }
 
@@ -254,10 +254,12 @@ ${userQuery.trim()}
     ): DocumentExtractionResult = withContext(Dispatchers.IO) {
         require(bytes.isNotEmpty()) { "The selected medical report is empty." }
         val prompt = """
-Read this user's medical report and return only one JSON object with this shape:
+Read this user's medical report, lab result, fitness report, or health-data document and return only one JSON object with this shape:
 {"summary":"plain-language summary","biomarkers":[{"name":"exact biomarker name","value":number,"secondaryValue":number|null,"unit":"unit printed in report","referenceRange":"range printed or null","collectionDate":"YYYY-MM-DD printed in report or null","confidence":number from 0 to 1|null}]}
 
-Extract only values that are visibly present. Never infer a missing value, unit, date, reference range, diagnosis, or result. For blood pressure, use systolic as value and diastolic as secondaryValue. Do not convert units. Keep the summary descriptive, not diagnostic. If no result is readable, return an empty biomarkers array and explain that in summary. File name: $fileName.
+Extract every clearly readable, numeric health result with its printed label, value, unit, and date when available. In particular, look for active calories/calories burned/active energy or exercise energy (exclude food calories), oxygen saturation/SpO2/O2 saturation/peripheral oxygen saturation, and water or fluid intake/hydration volume, as well as steps, heart rate, sleep, blood pressure, glucose, weight, and body temperature. Include repeated dated readings as separate entries. For blood pressure, use systolic as value and diastolic as secondaryValue.
+
+Only extract values that are actually present and readable. Never infer a missing value, unit, date, reference range, diagnosis, hydration amount, or result. Use a date from a nearby table heading only when it clearly applies to that reading. Do not convert units. Keep the summary descriptive, not diagnostic. If no result is readable, return an empty biomarkers array and explain that in summary. File name: $fileName.
 ${extractedText?.let { "\nActual text extracted from the selected document:\n$it" }.orEmpty()}
         """.trimIndent()
         val content = if (extractedText == null) {
@@ -270,7 +272,9 @@ ${extractedText?.let { "\nActual text extracted from the selected document:\n$it
             content { text(prompt) }
         }
         // PDF pages can take longer to process than a normal chat turn.
-        val response = withTimeout(120_000L) { model.generateContent(content) }
+        // Document extraction is output-constrained and benefits from the lighter report
+        // model; sending a large PDF through the general-purpose chat model adds latency.
+        val response = withTimeout(120_000L) { reportModel.generateContent(content) }
         val responseText = response.text?.trim().orEmpty()
         val jsonStart = responseText.indexOf('{')
         val jsonEnd = responseText.lastIndexOf('}')
@@ -519,7 +523,7 @@ $promptData
     ): ReportPeriodSummary {
         val periodRecords = records.asSequence()
             .filter { it.timestamp >= start.toEpochMilli() && it.timestamp < endExclusive.toEpochMilli() }
-            .filter { it.source != DataSource.DOCUMENT_EXTRACTION && it.value.isFinite() && it.value >= 0.0 }
+            .filter { it.value.isFinite() && it.value >= 0.0 }
             .toList()
         val jsonMetrics = JSONArray()
         val descriptions = mutableListOf<String>()

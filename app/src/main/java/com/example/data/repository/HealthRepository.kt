@@ -151,10 +151,18 @@ class HealthRepository(private val context: Context) {
     suspend fun addRecordsLocalFirst(records: List<HealthRecord>) = withContext(Dispatchers.IO) {
         if (records.isEmpty()) return@withContext
         val uid = currentUserId()
-        recordDao.insertRecords(records.map { it.toEntity(uid) })
+        val entities = records.map { it.toEntity(uid) }
+        val existing = entities.chunked(400)
+            .flatMap { chunk -> recordDao.getRecordsByIds(chunk.map { it.id }, uid) }
+            .associateBy { it.id }
+        val changedEntities = entities.filter { existing[it.id] != it }
+        if (changedEntities.isEmpty()) return@withContext
+        recordDao.insertRecords(changedEntities)
         if (uid.isNotEmpty()) {
+            val changedIds = changedEntities.mapTo(mutableSetOf()) { it.id }
+            val changedRecords = records.filter { record -> "$uid:${record.id}" in changedIds }
             cloudWriteScope.launch {
-                firestoreSync.syncHealthRecordsBatch(records, uid)
+                firestoreSync.syncHealthRecordsBatch(changedRecords, uid)
             }
         }
     }
@@ -164,21 +172,66 @@ class HealthRepository(private val context: Context) {
         sinceTimestamp: Long,
         dailyTotals: List<HealthRecord>
     ) = withContext(Dispatchers.IO) {
+        val uid = currentUserId()
+        val incomingEntities = dailyTotals.map { it.toEntity(uid) }
+        val existingEntities = recordDao.getRecordsForTypeSourceSince(
+            HealthMetricType.STEPS.name,
+            DataSource.HEALTH_CONNECT.name,
+            sinceTimestamp,
+            uid
+        )
+        if (existingEntities.toSet() == incomingEntities.toSet()) return@withContext
+
         db.withTransaction {
             recordDao.deleteRecordsForTypeSourceSince(
                 HealthMetricType.STEPS.name,
                 DataSource.HEALTH_CONNECT.name,
                 sinceTimestamp,
-                currentUserId()
+                uid
             )
-            if (dailyTotals.isNotEmpty()) {
-                recordDao.insertRecords(dailyTotals.map { it.toEntity(currentUserId()) })
+            if (incomingEntities.isNotEmpty()) {
+                recordDao.insertRecords(incomingEntities)
             }
         }
 
-        val uid = currentUserId()
         if (uid.isNotEmpty()) {
-            firestoreSync.replaceHealthConnectStepsSince(sinceTimestamp, dailyTotals, uid)
+            val snapshot = dailyTotals.toList()
+            cloudWriteScope.launch {
+                firestoreSync.replaceHealthConnectStepsSince(sinceTimestamp, snapshot, uid)
+            }
+        }
+    }
+
+    /** Replaces interval-based Health Connect calorie rows with deduplicated daily totals. */
+    suspend fun replaceHealthConnectCaloriesSince(
+        sinceTimestamp: Long,
+        dailyTotals: List<HealthRecord>
+    ) = withContext(Dispatchers.IO) {
+        val uid = currentUserId()
+        val incomingEntities = dailyTotals.map { it.toEntity(uid) }
+        val existingEntities = recordDao.getRecordsForTypeSourceSince(
+            HealthMetricType.CALORIES.name,
+            DataSource.HEALTH_CONNECT.name,
+            sinceTimestamp,
+            uid
+        )
+        if (existingEntities.toSet() == incomingEntities.toSet()) return@withContext
+
+        db.withTransaction {
+            recordDao.deleteRecordsForTypeSourceSince(
+                HealthMetricType.CALORIES.name,
+                DataSource.HEALTH_CONNECT.name,
+                sinceTimestamp,
+                uid
+            )
+            if (incomingEntities.isNotEmpty()) recordDao.insertRecords(incomingEntities)
+        }
+
+        if (uid.isNotEmpty()) {
+            val snapshot = dailyTotals.toList()
+            cloudWriteScope.launch {
+                firestoreSync.replaceHealthConnectCaloriesSince(sinceTimestamp, snapshot, uid)
+            }
         }
     }
 
@@ -295,6 +348,14 @@ class HealthRepository(private val context: Context) {
         docDao.insertDocument(doc.copy(userId = currentUserId()))
     }
 
+    suspend fun getVerifiedDocuments(userId: String): List<HealthDocumentEntity> = withContext(Dispatchers.IO) {
+        docDao.getVerifiedDocuments(userId)
+    }
+
+    suspend fun getDocument(userId: String, documentId: String): HealthDocumentEntity? = withContext(Dispatchers.IO) {
+        docDao.getDocument(userId, documentId)
+    }
+
     suspend fun deleteDocument(id: String) = withContext(Dispatchers.IO) {
         val uid = currentUserId()
         recordDao.deleteDocumentRecords(uid, "$uid:document_$id")
@@ -385,7 +446,11 @@ class HealthRepository(private val context: Context) {
         val zone = ZoneId.systemDefault()
         val today = LocalDate.now(zone)
         val dayCount = days.coerceIn(1, 365)
-        val firstDate = today.minusDays((dayCount - 1).toLong())
+        val firstDate = when (dayCount) {
+            7 -> today.minusDays((today.dayOfWeek.value - 1).toLong())
+            30 -> today.withDayOfMonth(1)
+            else -> today.minusDays((dayCount - 1).toLong())
+        }
         val start = firstDate.atStartOfDay(zone).toInstant()
         val entities = recordDao.getRecordsForTypeSince(
             metricType.name,
@@ -395,7 +460,6 @@ class HealthRepository(private val context: Context) {
         val records = entities.asSequence()
             .map { it.toDomain() }
             .filter { it.value.isFinite() && it.value >= 0.0 }
-            .filter { it.source != DataSource.DOCUMENT_EXTRACTION }
             .filter {
                 val date = java.time.Instant.ofEpochMilli(it.timestamp).atZone(zone).toLocalDate()
                 !date.isBefore(firstDate) && !date.isAfter(today)
@@ -442,7 +506,7 @@ class HealthRepository(private val context: Context) {
                 return@mapNotNull null
             }
             val validRecords = allPast14.map { it.toDomain() }
-                .filter { it.value.isFinite() && it.value >= 0.0 && it.source != DataSource.DOCUMENT_EXTRACTION }
+                .filter { it.value.isFinite() && it.value >= 0.0 }
             val dailyValues = if (type == HealthMetricType.STEPS) {
                 dailyStepTotalsByDate(validRecords, zone).mapValues { it.value.toDouble() }
             } else {

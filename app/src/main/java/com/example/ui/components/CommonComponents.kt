@@ -400,49 +400,62 @@ fun HourlyBarChart(
 }
 
 @Composable
-fun HeartRateWaveChart(
+fun HeartRatePeriodChart(
+    points: List<Pair<Float, Double>>,
+    startLabel: String,
+    endLabel: String,
     modifier: Modifier = Modifier,
     color: Color = CategoryRed
 ) {
-    Canvas(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(70.dp)
-    ) {
-        val w = size.width
-        val h = size.height
-        val path = Path()
-
-        val points = listOf(
-            0f to 0.5f,
-            0.1f to 0.52f,
-            0.18f to 0.48f,
-            0.25f to 0.5f,
-            0.3f to 0.25f,
-            0.35f to 0.85f,
-            0.4f to 0.15f,
-            0.45f to 0.6f,
-            0.5f to 0.5f,
-            0.6f to 0.51f,
-            0.68f to 0.35f,
-            0.72f to 0.75f,
-            0.76f to 0.2f,
-            0.8f to 0.55f,
-            0.85f to 0.5f,
-            1.0f to 0.5f
-        )
-
-        points.forEachIndexed { index, (xFrac, yFrac) ->
-            val x = xFrac * w
-            val y = yFrac * h
-            if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
+    val validPoints = points
+        .filter { it.first.isFinite() && it.second.isFinite() && it.second > 0.0 }
+        .sortedBy { it.first }
+    if (validPoints.isEmpty()) {
+        Box(
+            modifier = modifier.fillMaxWidth().height(120.dp)
+                .background(WarmSurfaceVariant, RoundedCornerShape(14.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Text("No heart-rate readings in this period", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
         }
+        return
+    }
 
-        drawPath(
-            path = path,
-            color = color,
-            style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
-        )
+    val minValue = (validPoints.minOf { it.second } - 5.0).coerceAtLeast(0.0)
+    val maxValue = validPoints.maxOf { it.second } + 5.0
+    val valueRange = (maxValue - minValue).coerceAtLeast(1.0)
+    Column(
+        modifier = modifier.fillMaxWidth()
+            .background(WarmSurface, RoundedCornerShape(16.dp))
+            .border(1.dp, WarmBorder, RoundedCornerShape(16.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Canvas(modifier = Modifier.fillMaxWidth().height(120.dp)) {
+            val gridColor = TextTertiary.copy(alpha = 0.2f)
+            for (line in 1..3) {
+                val y = size.height * line / 4f
+                drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1.dp.toPx())
+            }
+            val path = Path()
+            validPoints.forEachIndexed { index, (fraction, value) ->
+                val x = fraction.coerceIn(0f, 1f) * size.width
+                val y = size.height - (((value - minValue) / valueRange) * size.height).toFloat()
+                if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            if (validPoints.size > 1) {
+                drawPath(path, color, style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round))
+            }
+            validPoints.forEach { (fraction, value) ->
+                val x = fraction.coerceIn(0f, 1f) * size.width
+                val y = size.height - (((value - minValue) / valueRange) * size.height).toFloat()
+                drawCircle(color = color, radius = 3.5.dp.toPx(), center = Offset(x, y))
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(startLabel, style = MaterialTheme.typography.labelSmall, color = TextTertiary)
+            Text(endLabel, style = MaterialTheme.typography.labelSmall, color = TextTertiary)
+        }
     }
 }
 
@@ -528,7 +541,16 @@ fun InteractiveTrendChart(
     val days = windowDays.coerceIn(1, 365)
     val zone = remember { ZoneId.systemDefault() }
     val today = LocalDate.now(zone)
-    val firstDate = today.minusDays((days - 1).toLong())
+    val firstDate = when (days) {
+        7 -> today.minusDays((today.dayOfWeek.value - 1).toLong())
+        30 -> today.withDayOfMonth(1)
+        else -> today.minusDays((days - 1).toLong())
+    }
+    val chartDayCount = when (days) {
+        7 -> 7
+        30 -> today.dayOfMonth
+        else -> days
+    }
     val dateFormatter = remember { DateTimeFormatter.ofPattern("MMM d", Locale.getDefault()) }
 
     if (points.isEmpty()) {
@@ -592,12 +614,12 @@ fun InteractiveTrendChart(
                 )
             }
 
-            val pixelsPerDay = w / days
+            val pixelsPerDay = w / chartDayCount
             val barWidth = (pixelsPerDay * 0.62f).coerceAtLeast(2.dp.toPx()).coerceAtMost(22.dp.toPx())
             validPoints.sortedBy { it.first }.forEach { (timestamp, value) ->
                 val date = java.time.Instant.ofEpochMilli(timestamp).atZone(zone).toLocalDate()
                 val dayIndex = ChronoUnit.DAYS.between(firstDate, date)
-                    .toFloat().coerceIn(0f, (days - 1).toFloat())
+                    .toFloat().coerceIn(0f, (chartDayCount - 1).toFloat())
                 val centerX = pixelsPerDay * (dayIndex + 0.5f)
                 val barHeight = (((value - minVal) / valRange) * h).toFloat().coerceAtLeast(2.dp.toPx())
                 drawRoundRect(
@@ -621,7 +643,16 @@ fun InteractiveTrendChart(
                 style = MaterialTheme.typography.labelSmall,
                 color = TextTertiary
             )
-            Text("$days day${if (days == 1) "" else "s"} · $unit", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+            Text(
+                when (days) {
+                    1 -> "Today · $unit"
+                    7 -> "This week · $unit"
+                    30 -> "This month · $unit"
+                    else -> "$days days · $unit"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary
+            )
             Text("Today", style = MaterialTheme.typography.labelSmall, color = TextTertiary)
         }
     }

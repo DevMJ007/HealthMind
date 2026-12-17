@@ -18,6 +18,7 @@ data class HealthSyncResult(
     val records: List<HealthRecord> = emptyList(),
     val grantedCategories: Set<HealthMetricType> = emptySet(),
     val stepRangeStartTime: Long? = null,
+    val calorieRangeStartTime: Long? = null,
     val message: String = "",
     val lastSuccessfulSyncTime: Long? = null,
     val lastAttemptTime: Long = System.currentTimeMillis()

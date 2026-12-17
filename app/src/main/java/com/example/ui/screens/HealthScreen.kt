@@ -80,7 +80,6 @@ fun HealthScreen(
     val recordsForActive = remember(uiState.records, activeMetric) {
         uiState.records.filter {
             it.type == activeMetric &&
-                it.source != DataSource.DOCUMENT_EXTRACTION &&
                 it.value.isFinite() && it.value >= 0.0
         }
     }
@@ -103,11 +102,13 @@ fun HealthScreen(
     val latestDataEntry = dailyMetricValues.entries.maxByOrNull { it.key }
     val latestRecord = recordsForActive.maxByOrNull { it.timestamp }
     val dailyValue = dailyMetricValues[today]
+    val weekStart = today.minusDays((today.dayOfWeek.value - 1).toLong())
+    val monthStart = today.withDayOfMonth(1)
     val weeklyAverage = dailyMetricValues.filterKeys {
-        !it.isBefore(today.minusDays(6)) && !it.isAfter(today)
+        !it.isBefore(weekStart) && !it.isAfter(today)
     }.values.takeIf { it.isNotEmpty() }?.average()
     val monthlyAverage = dailyMetricValues.filterKeys {
-        !it.isBefore(today.minusDays(29)) && !it.isAfter(today)
+        !it.isBefore(monthStart) && !it.isAfter(today)
     }.values.takeIf { it.isNotEmpty() }?.average()
     val establishedBaseline = baseline?.takeIf { it.sampleCount >= 3 }
 
@@ -280,6 +281,15 @@ fun HealthScreen(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = TextSecondary
                                     )
+                                    if (latestRecord?.source == DataSource.DOCUMENT_EXTRACTION &&
+                                        latestRecord.note?.contains("report date not provided") == true
+                                    ) {
+                                        Text(
+                                            text = "Report date missing · shown by saved date",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = TextTertiary
+                                        )
+                                    }
                                 } else {
                                     Text(
                                         text = "No dated readings in this history",
@@ -329,7 +339,7 @@ fun HealthScreen(
 
                         Spacer(modifier = Modifier.height(16.dp))
 
-                        // Timeframe Segmented Control (1D, 7D, 30D, 3M, 1Y)
+                        // Week and month use local calendar boundaries; longer windows are rolling.
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -338,7 +348,7 @@ fun HealthScreen(
                                 .padding(3.dp),
                             horizontalArrangement = Arrangement.SpaceEvenly
                         ) {
-                            listOf(1 to "1D", 7 to "7D", 30 to "30D", 90 to "3M", 365 to "1Y").forEach { (days, label) ->
+                            listOf(1 to "1D", 7 to "Week", 30 to "Month", 90 to "3M", 365 to "1Y").forEach { (days, label) ->
                                 val isSelected = selectedTimeframeDays == days
                                 Box(
                                     modifier = Modifier
@@ -449,7 +459,7 @@ fun HealthScreen(
                         modifier = Modifier.weight(1f)
                     )
                     StatSummaryCard(
-                        title = "7-day average",
+                        title = "This week avg",
                         valueStr = "${formatMetricValue(weeklyAverage)} ${activeMetric.unit}",
                         modifier = Modifier.weight(1f)
                     )
@@ -462,7 +472,7 @@ fun HealthScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     StatSummaryCard(
-                        title = "30-day average",
+                        title = "This month avg",
                         valueStr = "${formatMetricValue(monthlyAverage)} ${activeMetric.unit}",
                         modifier = Modifier.weight(1f)
                     )

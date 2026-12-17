@@ -282,6 +282,17 @@ fun DocumentUploadDialog(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     val visibleDraft = reviewDraft?.takeIf { it.id == selectedDocumentId || selectedUri == null }
 
+    LaunchedEffect(isOpen, reviewDraft?.id) {
+        if (isOpen && reviewDraft != null && reviewDraft.id != selectedDocumentId) {
+            selectedUri = null
+            selectedDocumentId = reviewDraft.id
+            selectedFileName = reviewDraft.fileName
+            selectedMimeType = reviewDraft.mimeType
+            selectedSizeBytes = reviewDraft.fileSizeBytes
+            selectedFileSize = "${reviewDraft.fileSizeBytes / 1024} KB"
+        }
+    }
+
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->

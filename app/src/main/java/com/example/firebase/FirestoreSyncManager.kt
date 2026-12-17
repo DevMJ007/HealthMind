@@ -290,6 +290,42 @@ class FirestoreSyncManager(private val context: Context) {
         }
     }
 
+    /** Removes stale interval-based calorie rows and writes the deduplicated daily totals. */
+    suspend fun replaceHealthConnectCaloriesSince(
+        sinceTimestamp: Long,
+        dailyTotals: List<HealthRecord>,
+        userId: String
+    ) {
+        if (userId.isEmpty()) return
+        try {
+            val collection = firestore.collection("users").document(userId).collection("health_records")
+            val oldCalorieDocuments = collection.whereEqualTo("type", HealthMetricType.CALORIES.name)
+                .get()
+                .await()
+                .documents
+                .filter { document ->
+                    document.getString("source") == DataSource.HEALTH_CONNECT.name &&
+                        (document.getLong("timestamp") ?: Long.MIN_VALUE) >= sinceTimestamp
+                }
+            val retainedIds = dailyTotals.mapTo(mutableSetOf()) { it.id }
+
+            oldCalorieDocuments.filterNot { it.id in retainedIds }.chunked(400).forEach { chunk ->
+                val batch = firestore.batch()
+                chunk.forEach { batch.delete(it.reference) }
+                batch.commit().await()
+            }
+            dailyTotals.chunked(400).forEach { chunk ->
+                val batch = firestore.batch()
+                chunk.forEach { record ->
+                    batch.set(collection.document(record.id), record.toFirestoreData(userId), SetOptions.merge())
+                }
+                batch.commit().await()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to replace Health Connect calorie rows: ${e.message}")
+        }
+    }
+
     private fun HealthRecord.toFirestoreData(userId: String) = hashMapOf(
         "id" to id,
         "userId" to userId,

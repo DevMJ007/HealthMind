@@ -273,7 +273,7 @@ class HealthConnectBridge(private val context: Context) {
         applyGrantedCategories(categories, persist = true)
     }
 
-    suspend fun synchronizeHealthRecords(): HealthSyncResult = withContext(Dispatchers.IO) {
+    suspend fun synchronizeHealthRecords(recentOnly: Boolean = false): HealthSyncResult = withContext(Dispatchers.IO) {
         val attemptTime = System.currentTimeMillis()
         prefs.edit().putLong("last_sync_attempt_time", attemptTime).apply()
         _lastSyncTimestamp.value = attemptTime
@@ -322,9 +322,15 @@ class HealthConnectBridge(private val context: Context) {
             val today = LocalDate.now(zone)
             val historyGranted = HealthPermission.PERMISSION_READ_HEALTH_DATA_HISTORY in
                 client.permissionController.getGrantedPermissions()
-            // Keep the chart ranges honest: without explicit history access Health Connect
-            // exposes only the recent 30 days; with it, sync a full rolling year.
-            val startDate = today.minusDays(if (historyGranted) 364L else 29L)
+            // Foreground refreshes poll a short rolling window so they can run regularly
+            // without rereading a year's worth of records. Explicit/manual refreshes retain
+            // the full range available to the app, including history when granted.
+            val canUseRecentWindow = recentOnly && _lastSuccessfulSyncTimestamp.value != null
+            val startDate = if (canUseRecentWindow) {
+                today.minusDays(6L)
+            } else {
+                today.minusDays(if (historyGranted) 364L else 29L)
+            }
             val startTime = startDate.atStartOfDay(zone).toInstant()
             val timeFilter = TimeRangeFilter.between(startTime, endTime)
 
@@ -399,6 +405,9 @@ class HealthConnectBridge(private val context: Context) {
                 grantedCategories = grantedCategories,
                 stepRangeStartTime = startTime.toEpochMilli().takeIf {
                     HealthMetricType.STEPS in grantedCategories
+                },
+                calorieRangeStartTime = startTime.toEpochMilli().takeIf {
+                    HealthMetricType.CALORIES in grantedCategories
                 },
                 message = message,
                 lastSuccessfulSyncTime = successTime,
@@ -531,18 +540,24 @@ class HealthConnectBridge(private val context: Context) {
         out: MutableList<HealthRecord>
     ) {
         for (record in readAllRecords(client, HeartRateRecord::class, timeFilter)) {
-            val bpm = record.samples.firstOrNull()?.beatsPerMinute?.toDouble() ?: continue
-            out.add(
-                HealthRecord(
-                    id = "hc_hr_${record.metadata.id.ifEmpty { UUID.randomUUID().toString() }}",
-                    type = HealthMetricType.HEART_RATE,
-                    value = bpm,
-                    unit = "bpm",
-                    timestamp = record.startTime.toEpochMilli(),
-                    source = DataSource.HEALTH_CONNECT,
-                    note = record.metadata.dataOrigin.packageName
+            val stableRecordId = record.metadata.id.ifEmpty { record.startTime.toEpochMilli().toString() }
+            record.samples.forEachIndexed { sampleIndex, sample ->
+                val bpm = sample.beatsPerMinute.toDouble()
+                if (!bpm.isFinite() || bpm <= 0.0) return@forEachIndexed
+                out.add(
+                    HealthRecord(
+                        // Keep sample zero's former id so a refresh updates the old row
+                        // instead of leaving a duplicate first reading behind.
+                        id = if (sampleIndex == 0) "hc_hr_$stableRecordId" else "hc_hr_${stableRecordId}_$sampleIndex",
+                        type = HealthMetricType.HEART_RATE,
+                        value = bpm,
+                        unit = "bpm",
+                        timestamp = sample.time.toEpochMilli(),
+                        source = DataSource.HEALTH_CONNECT,
+                        note = record.metadata.dataOrigin.packageName
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -715,16 +730,29 @@ class HealthConnectBridge(private val context: Context) {
         timeFilter: TimeRangeFilter,
         out: MutableList<HealthRecord>
     ) {
-        for (record in readAllRecords(client, ActiveCaloriesBurnedRecord::class, timeFilter)) {
+        val zone = ZoneId.systemDefault()
+        val dailyTotals = client.aggregateGroupByPeriod(
+            AggregateGroupByPeriodRequest(
+                metrics = setOf(ActiveCaloriesBurnedRecord.ACTIVE_CALORIES_TOTAL),
+                timeRangeFilter = timeFilter,
+                timeRangeSlicer = Period.ofDays(1)
+            )
+        )
+        for (bucket in dailyTotals) {
+            val calories = bucket.result[ActiveCaloriesBurnedRecord.ACTIVE_CALORIES_TOTAL]
+                ?.inKilocalories ?: continue
+            if (!calories.isFinite() || calories <= 0.0) continue
+            val date = bucket.startTime.toLocalDate()
+            val dayStart = date.atStartOfDay(zone).toInstant()
             out.add(
                 HealthRecord(
-                    id = "hc_cal_${record.metadata.id.ifEmpty { UUID.randomUUID().toString() }}",
+                    id = "hc_cal_day_${dayStart.toEpochMilli()}",
                     type = HealthMetricType.CALORIES,
-                    value = record.energy.inKilocalories,
+                    value = calories,
                     unit = "kcal",
-                    timestamp = record.startTime.toEpochMilli(),
+                    timestamp = dayStart.toEpochMilli(),
                     source = DataSource.HEALTH_CONNECT,
-                    note = record.metadata.dataOrigin.packageName
+                    note = "Health Connect daily active-calorie aggregate"
                 )
             )
         }

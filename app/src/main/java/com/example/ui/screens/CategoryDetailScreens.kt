@@ -36,6 +36,7 @@ import com.example.ui.components.*
 import com.example.ui.theme.*
 import java.text.SimpleDateFormat
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -578,12 +579,35 @@ fun HeartHealthScreen(
     val uiState by viewModel.uiState.collectAsState()
     var selectedTab by remember { mutableStateOf(0) }
     val tabs = listOf("Day", "Week", "Month")
-
-    val hrRecords = uiState.records.filter { it.type == HealthMetricType.HEART_RATE }
+    val selectedPeriod = when (selectedTab) {
+        1 -> HealthPeriod.WEEK
+        2 -> HealthPeriod.MONTH
+        else -> HealthPeriod.DAY
+    }
+    val range = HealthPeriods.current(selectedPeriod, ZonedDateTime.now(ZoneId.systemDefault()))
+    val hrRecords = uiState.records.filter {
+        it.type == HealthMetricType.HEART_RATE && range.contains(it.timestamp) && it.value.isFinite() && it.value > 0.0
+    }
     val latestHr = hrRecords.maxByOrNull { it.timestamp }
     val baseline = uiState.baselines[HealthMetricType.HEART_RATE]
     val hrBaseline = if (baseline != null && baseline.sampleCount >= 3) baseline else null
     val hrValues = hrRecords.map { it.value }
+    val rangeDurationMillis = (range.endExclusive.toEpochMilli() - range.start.toEpochMilli()).coerceAtLeast(1L)
+    val heartRateChartPoints = if (selectedPeriod == HealthPeriod.DAY) {
+        hrRecords.map { record ->
+            ((record.timestamp - range.start.toEpochMilli()).toDouble() / rangeDurationMillis).toFloat() to record.value
+        }
+    } else {
+        hrRecords.groupBy { Instant.ofEpochMilli(it.timestamp).atZone(range.zone).toLocalDate() }
+            .map { (date, readings) ->
+                val midpoint = date.atStartOfDay(range.zone).toInstant().toEpochMilli() + 12 * 60 * 60 * 1000L
+                ((midpoint - range.start.toEpochMilli()).toDouble() / rangeDurationMillis).toFloat() to
+                    readings.map { it.value }.average()
+            }
+    }
+    val dateFormatter = DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())
+    val chartStartLabel = if (selectedPeriod == HealthPeriod.DAY) "12 AM" else range.startDate.format(dateFormatter)
+    val chartEndLabel = if (selectedPeriod == HealthPeriod.DAY) "Now" else range.currentDate.format(dateFormatter)
 
     val hasData = latestHr != null
 
@@ -602,7 +626,7 @@ fun HeartHealthScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             item { TimeTabSelector(tabs = tabs, selectedIndex = selectedTab, onSelect = { selectedTab = it }) }
-            item { DateNavigator(dateText = remember { SimpleDateFormat("EEE, d MMM yyyy", Locale.US).format(Date()) }) }
+            item { DateNavigator(dateText = range.displayLabel()) }
 
             // Big Heart BPM Display (real data or empty state)
             item {
@@ -663,7 +687,11 @@ fun HeartHealthScreen(
 
                         Spacer(modifier = Modifier.height(16.dp))
                         if (hasData) {
-                            HeartRateWaveChart()
+                            HeartRatePeriodChart(
+                                points = heartRateChartPoints,
+                                startLabel = chartStartLabel,
+                                endLabel = chartEndLabel
+                            )
                         } else {
                             Text(
                                 text = "Connect a compatible health source to see your heart-rate trend.",
@@ -930,18 +958,25 @@ fun CycleTrackingScreen(
 @Composable
 fun NutritionHydrationScreen(
     viewModel: HealthMindViewModel,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    initialTab: Int = 0
 ) {
     val uiState by viewModel.uiState.collectAsState()
-    var selectedTab by remember { mutableStateOf(0) }
-    val tabs = listOf("Nutrition", "Hydration")
+    var selectedTab by remember(initialTab) { mutableStateOf(initialTab.coerceIn(0, 1)) }
+    val tabs = listOf("Calories", "Hydration")
 
     val calorieRecords = uiState.records.filter { it.type == HealthMetricType.CALORIES }
     val hydrationRecords = uiState.records.filter { it.type == HealthMetricType.HYDRATION }
-    val latestCalories = calorieRecords.maxByOrNull { it.timestamp }
+    val localZone = ZoneId.systemDefault()
+    val today = LocalDate.now(localZone)
+    val todaysCalories = calorieRecords.asSequence()
+        .filter { it.value.isFinite() && it.value >= 0.0 }
+        .filter { Instant.ofEpochMilli(it.timestamp).atZone(localZone).toLocalDate() == today }
+        .sumOf { it.value }
+    val hasTodaysCalories = todaysCalories > 0.0
     val latestHydration = hydrationRecords.maxByOrNull { it.timestamp }
 
-    val calorieGoal = 2000.0
+    val calorieGoal = HealthMetricType.CALORIES.standardBaseline
     val hydrationGoal = 2500.0
 
     Column(
@@ -949,7 +984,7 @@ fun NutritionHydrationScreen(
             .fillMaxSize()
             .background(WarmBackground)
     ) {
-        DetailHeader(title = "Nutrition & Hydration", onBack = onBack)
+        DetailHeader(title = "Active Calories & Hydration", onBack = onBack)
 
         LazyColumn(
             modifier = Modifier
@@ -965,13 +1000,12 @@ fun NutritionHydrationScreen(
             item {
                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     if (selectedTab == 0) {
-                        val cal = latestCalories?.value
-                        if (cal != null) {
+                        if (hasTodaysCalories) {
                             CircularGoalProgress(
-                                progress = (cal / calorieGoal).coerceIn(0.0, 1.0).toFloat(),
-                                primaryText = String.format(Locale.US, "%,.0f", cal),
+                                progress = (todaysCalories / calorieGoal).coerceIn(0.0, 1.0).toFloat(),
+                                primaryText = String.format(Locale.US, "%,.0f", todaysCalories),
                                 secondaryText = "of ${String.format(Locale.US, "%,.0f", calorieGoal)} kcal",
-                                subText = "Latest recorded intake",
+                                subText = "Active calories today",
                                 progressColor = CategoryGreen,
                                 trackColor = CategoryGreenBg,
                                 size = 190.dp
@@ -1021,8 +1055,10 @@ fun NutritionHydrationScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     MiniStatCard(
-                        title = if (selectedTab == 0) "Calorie records" else "Hydration records",
-                        value = (if (selectedTab == 0) calorieRecords else hydrationRecords).size.toString(),
+                        title = if (selectedTab == 0) "Calorie records today" else "Hydration records",
+                        value = (if (selectedTab == 0) calorieRecords.count {
+                            Instant.ofEpochMilli(it.timestamp).atZone(localZone).toLocalDate() == today
+                        } else hydrationRecords.size).toString(),
                         modifier = Modifier.weight(1f)
                     )
                     MiniStatCard(
@@ -1034,7 +1070,7 @@ fun NutritionHydrationScreen(
             }
 
             // Empty state guidance
-            if ((selectedTab == 0 && latestCalories == null) || (selectedTab == 1 && latestHydration == null)) {
+            if ((selectedTab == 0 && !hasTodaysCalories) || (selectedTab == 1 && latestHydration == null)) {
                 item {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = WarmSurface),
@@ -1049,7 +1085,7 @@ fun NutritionHydrationScreen(
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(
-                                text = if (selectedTab == 0) "No calorie records available." else "No hydration records available.",
+                                text = if (selectedTab == 0) "No active-calorie records available today." else "No hydration records available.",
                                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                                 color = TextPrimary,
                                 textAlign = TextAlign.Center

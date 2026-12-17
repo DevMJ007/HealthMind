@@ -45,6 +45,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.*
@@ -57,6 +59,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.SimpleDateFormat
+import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.*
@@ -75,6 +78,7 @@ data class DocumentReviewDraft(
     val fileName: String,
     val mimeType: String,
     val fileSizeBytes: Long,
+    val uploadTimestamp: Long,
     val storagePath: String,
     val analysis: DocumentExtractionResult
 )
@@ -153,10 +157,12 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                         }
                 }
             }
-            if (autoSync.value) syncHealthConnectNow(showNotifications = false, force = true)
+            if (autoSync.value) syncHealthConnectNow(showNotifications = false, force = true, recentOnly = true)
         }
     }
     private val healthSyncMutex = Mutex()
+    private var foregroundHealthPollJob: Job? = null
+    @Volatile private var isAppForegrounded = false
     private val chatHistorySyncMutex = Mutex()
     @Volatile private var activeDocumentUpload: Job? = null
     private var activeAiRequestJob: Job? = null
@@ -234,21 +240,31 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
 
     fun onAppForegrounded() {
         stepCounterBridge.startTracking()
-        viewModelScope.launch {
+        if (isAppForegrounded && foregroundHealthPollJob?.isActive == true) return
+        isAppForegrounded = true
+        foregroundHealthPollJob?.cancel()
+        foregroundHealthPollJob = viewModelScope.launch {
             refreshDailyStepTotal()
             activeUserId.value.takeIf { it.isNotBlank() }?.let { userId ->
                 retryPendingChatHistorySync(userId)
                 retryPendingChatDeletions(userId)
             }
             if (autoSync.value) {
-                // A wearable companion may have just published new records while HealthMind
-                // was in the background. Bypass the short freshness cache on foreground.
-                syncHealthConnectNow(showNotifications = false, force = true)
+                // A wearable companion may have just published records, or publish them
+                // shortly after returning from its app. Refresh now and poll while visible.
+                syncHealthConnectNow(showNotifications = false, force = true, recentOnly = true)
+            }
+            while (isActive && isAppForegrounded) {
+                delay(5 * 60_000L)
+                if (autoSync.value) syncHealthConnectNow(showNotifications = false, force = true, recentOnly = true)
             }
         }
     }
 
     fun onAppBackgrounded() {
+        isAppForegrounded = false
+        foregroundHealthPollJob?.cancel()
+        foregroundHealthPollJob = null
         stepCounterBridge.stopTracking()
     }
 
@@ -336,6 +352,8 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 repository.setActiveUser(uid)
                 restoreChatHistoryForUser(uid)
                 if (uid.isNotBlank()) {
+                    runCatching { backfillVerifiedDocumentMetrics(uid) }
+                        .onFailure { error -> Log.w("MedicalDocument", "Could not backfill saved report metrics (${error.javaClass.simpleName}).") }
                     runCatching { syncHealthGoalsWithCloud(uid) }
                         .onFailure { error ->
                             if (!isOfflineFirestoreError(error)) {
@@ -671,7 +689,8 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
     fun syncHealthConnectNow(
         showNotifications: Boolean = true,
         force: Boolean = showNotifications,
-        allowRetry: Boolean = true
+        allowRetry: Boolean = true,
+        recentOnly: Boolean = false
     ) {
         viewModelScope.launch {
             val lastSuccess = healthConnectBridge.lastSuccessfulSyncTimestamp.value
@@ -719,16 +738,22 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                     )
                 }
 
-                val result = healthConnectBridge.synchronizeHealthRecords()
+                val result = healthConnectBridge.synchronizeHealthRecords(recentOnly = recentOnly)
                 val syncSucceeded = result.outcome == HealthSyncOutcome.SUCCESS ||
                     result.outcome == HealthSyncOutcome.NO_RECORDS
                 if (syncSucceeded && result.stepRangeStartTime != null) {
                     val stepRecords = result.records.filter { it.type == HealthMetricType.STEPS }
                     repository.replaceHealthConnectStepsSince(result.stepRangeStartTime, stepRecords)
                 }
-                val otherRecords = result.records.filter { it.type != HealthMetricType.STEPS }
+                if (syncSucceeded && result.calorieRangeStartTime != null) {
+                    val calorieRecords = result.records.filter { it.type == HealthMetricType.CALORIES }
+                    repository.replaceHealthConnectCaloriesSince(result.calorieRangeStartTime, calorieRecords)
+                }
+                val otherRecords = result.records.filter {
+                    it.type != HealthMetricType.STEPS && it.type != HealthMetricType.CALORIES
+                }
                 if (otherRecords.isNotEmpty()) {
-                    repository.addRecords(otherRecords)
+                    repository.addRecordsLocalFirst(otherRecords)
                 }
                 _hourlyStepTotals.value = if (HealthMetricType.STEPS in result.grantedCategories) {
                     healthConnectBridge.fetchTodayHourlySteps()
@@ -1325,7 +1350,7 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 )
             }
             var reportSavedLocally = false
-            var analysisFailed = false
+            var stagedDocument: HealthDocumentEntity? = null
             try {
                 val uid = activeUserId.value
                 val firebaseUid = FirebaseAuth.getInstance().currentUser?.uid
@@ -1346,6 +1371,33 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                 val safeDocumentId = documentId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(80)
                 val storagePath = "medical_reports/$safeUid/${safeDocumentId}_$safeName"
                 val localFile = resolveLocalReportFile(uid, storagePath)
+
+                // Persist the original report and a visible processing row before calling AI.
+                // A slow/failed model request must not make the user's upload disappear.
+                withContext(Dispatchers.IO) {
+                    val directory = localFile.parentFile
+                    require(directory != null && (directory.exists() || directory.mkdirs())) {
+                        "Could not create private report storage on this device."
+                    }
+                    localFile.writeBytes(bytes)
+                }
+                val pendingDocument = HealthDocumentEntity(
+                    id = documentId,
+                    fileName = fileName,
+                    fileType = mimeType,
+                    uploadTimestamp = System.currentTimeMillis(),
+                    extractedCount = 0,
+                    rawContent = "",
+                    userId = uid,
+                    storagePath = storagePath,
+                    summary = "Report saved on this device. AI analysis is in progress.",
+                    extractedJson = "[]",
+                    fileSizeBytes = bytes.size.toLong(),
+                    reviewStatus = "analyzing"
+                )
+                repository.addDocument(pendingDocument)
+                stagedDocument = pendingDocument
+                reportSavedLocally = true
                 _uiState.update { it.copy(documentUploadProgress = 0.45f) }
 
                 val extractedText = when {
@@ -1359,38 +1411,15 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                         biomarkers = emptyList()
                     )
                 } else {
-                    try {
-                        aiEngine.extractDocument(fileName, mimeType, bytes, extractedText)
-                    } catch (e: Exception) {
-                        analysisFailed = true
-                        throw e
-                    }
+                    aiEngine.extractDocument(fileName, mimeType, bytes, extractedText)
                 }
                 _uiState.update { it.copy(documentUploadProgress = 0.85f) }
-                withContext(Dispatchers.IO) {
-                    val directory = localFile.parentFile
-                    require(directory != null && (directory.exists() || directory.mkdirs())) {
-                        "Could not create private report storage on this device."
-                    }
-                    localFile.writeBytes(bytes)
-                }
-                reportSavedLocally = true
-
-                val createdAt = System.currentTimeMillis()
                 val biomarkerMaps = analysis.biomarkers.map { it.toFirestoreMap() }
                 repository.addDocument(
-                    HealthDocumentEntity(
-                        id = documentId,
-                        fileName = fileName,
-                        fileType = mimeType,
-                        uploadTimestamp = createdAt,
+                    pendingDocument.copy(
                         extractedCount = analysis.biomarkers.size,
-                        rawContent = "",
-                        userId = uid,
-                        storagePath = storagePath,
                         summary = analysis.summary,
                         extractedJson = biomarkerMaps.toJson(),
-                        fileSizeBytes = bytes.size.toLong(),
                         reviewStatus = "pending_review"
                     )
                 )
@@ -1404,25 +1433,42 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                             fileName = fileName,
                             mimeType = mimeType,
                             fileSizeBytes = bytes.size.toLong(),
+                            uploadTimestamp = pendingDocument.uploadTimestamp,
                             storagePath = storagePath,
                             analysis = analysis
                         )
                     )
                 }
             } catch (e: CancellationException) {
+                stagedDocument?.let { pending ->
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        repository.addDocument(
+                            pending.copy(
+                                summary = "Analysis was canceled. The saved report is available in your report history.",
+                                reviewStatus = "analysis_failed"
+                            )
+                        )
+                    }
+                }
                 throw e
             } catch (e: Exception) {
+                stagedDocument?.let { pending ->
+                    runCatching {
+                        repository.addDocument(
+                            pending.copy(
+                                summary = "Analysis did not finish. The report is saved on this device; upload it again to retry.",
+                                reviewStatus = "analysis_failed"
+                            )
+                        )
+                    }
+                }
                 Log.w(
                     "MedicalDocument",
                     "Local save or extraction failed (stage=${if (reportSavedLocally) "analysis" else "read"}, type=${e.javaClass.simpleName})."
                 )
                 _uiState.update {
                     it.copy(
-                        documentUploadError = if (analysisFailed) {
-                            "AI analysis did not finish, so the report has not been saved to history. ${aiFailureMessage(e)}"
-                        } else {
-                            documentFailureMessage(e, reportSavedLocally)
-                        }
+                        documentUploadError = documentFailureMessage(e, reportSavedLocally)
                     )
                 }
             } finally {
@@ -1438,6 +1484,40 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
     fun cancelDocumentUpload() {
         activeDocumentUpload?.cancel()
         _uiState.update { it.copy(isDocumentUploading = false, documentUploadError = "Report analysis canceled.") }
+    }
+
+    fun reviewSavedDocument(documentId: String) {
+        viewModelScope.launch {
+            try {
+                val uid = activeUserId.value
+                require(uid.isNotBlank() && FirebaseAuth.getInstance().currentUser?.uid == uid) {
+                    "Sign in with the account that owns this report."
+                }
+                val document = repository.getDocument(uid, documentId)
+                    ?: throw IllegalStateException("This report could not be found on this device.")
+                require(document.reviewStatus == "pending_review") {
+                    "This report does not have extracted values waiting for review."
+                }
+                val biomarkers = parseExtractedBiomarkers(document.extractedJson)
+                _uiState.update {
+                    it.copy(
+                        isDocumentUploadOpen = true,
+                        documentUploadError = null,
+                        documentDraft = DocumentReviewDraft(
+                            id = document.id,
+                            fileName = document.fileName,
+                            mimeType = document.fileType,
+                            fileSizeBytes = document.fileSizeBytes,
+                            uploadTimestamp = document.uploadTimestamp,
+                            storagePath = document.storagePath,
+                            analysis = DocumentExtractionResult(document.summary, biomarkers)
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(notificationMessage = e.message ?: "Could not reopen report values.") }
+            }
+        }
     }
 
     fun confirmDocumentReview() {
@@ -1456,7 +1536,7 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                         id = draft.id,
                         fileName = draft.fileName,
                         fileType = draft.mimeType,
-                        uploadTimestamp = System.currentTimeMillis(),
+                        uploadTimestamp = draft.uploadTimestamp,
                         extractedCount = draft.analysis.biomarkers.size,
                         rawContent = "",
                         userId = uid,
@@ -1468,7 +1548,7 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                     )
                 )
                 val records = draft.analysis.biomarkers.mapIndexedNotNull { index, biomarker ->
-                    biomarker.toHealthRecord(draft.id, index)
+                    biomarker.toHealthRecord(draft.id, index, draft.uploadTimestamp)
                 }
                 if (records.isNotEmpty()) repository.addRecordsLocalFirst(records)
                 _uiState.update {
@@ -1476,10 +1556,10 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                         isSavingDocumentReview = false,
                         documentDraft = null,
                         isDocumentUploadOpen = false,
-                        notificationMessage = if (records.isEmpty()) {
-                            "Medical report saved. Its extracted values remain in report history and were not added to dated health records."
-                        } else {
-                            "Medical report saved with ${records.size} extracted value(s). They are available now; account sync continues in the background."
+                        notificationMessage = when {
+                            records.isEmpty() -> "Report saved. Its extracted markers are available in report history but do not match a supported health metric."
+                            records.size < draft.analysis.biomarkers.size -> "${records.size} supported metric value(s) saved. Other extracted markers remain in report history."
+                            else -> "${records.size} health metric value(s) saved from the report. Account sync continues in the background."
                         }
                     )
                 }
@@ -1606,28 +1686,110 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         }
     }.toString()
 
-    private fun ExtractedBiomarker.toHealthRecord(documentId: String, index: Int): HealthRecord? {
-        val date = collectionDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() } ?: return null
-        val timestamp = date.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+    private fun parseExtractedBiomarkers(json: String): List<ExtractedBiomarker> {
+        val array = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
+        return buildList {
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val name = item.optString("name").trim()
+                val unit = item.optString("unit").trim()
+                val value = item.optDouble("value", Double.NaN)
+                if (name.isBlank() || unit.isBlank() || !value.isFinite()) continue
+                val secondary = item.optDouble("secondaryValue", Double.NaN)
+                val confidence = item.optDouble("confidence", Double.NaN)
+                add(
+                    ExtractedBiomarker(
+                        name = name,
+                        value = value,
+                        secondaryValue = secondary.takeIf { it.isFinite() },
+                        unit = unit,
+                        referenceRange = item.optString("referenceRange").takeUnless { it.isBlank() || it == "null" },
+                        collectionDate = item.optString("collectionDate").takeUnless { it.isBlank() || it == "null" },
+                        confidence = confidence.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0)
+                    )
+                )
+            }
+        }
+    }
+
+    private suspend fun backfillVerifiedDocumentMetrics(userId: String) {
+        val records = repository.getVerifiedDocuments(userId).flatMap { document ->
+            parseExtractedBiomarkers(document.extractedJson).mapIndexedNotNull { index, biomarker ->
+                biomarker.toHealthRecord(document.id, index, document.uploadTimestamp)
+            }
+        }
+        if (records.isNotEmpty()) repository.addRecordsLocalFirst(records)
+    }
+
+    private fun ExtractedBiomarker.toHealthRecord(
+        documentId: String,
+        index: Int,
+        fallbackTimestamp: Long = System.currentTimeMillis()
+    ): HealthRecord? {
+        val date = collectionDate?.let(::parseReportDate)
+        val dateWasProvided = date != null
+        val displayDate = date ?: Instant.ofEpochMilli(fallbackTimestamp.takeIf { it > 0L } ?: System.currentTimeMillis())
+            .atZone(ZoneId.systemDefault())
+            .toLocalDate()
+        val timestamp = displayDate.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
         val normalized = name.lowercase(Locale.ROOT)
+        val normalizedUnit = unit.trim().lowercase(Locale.ROOT).replace(" ", "")
+        val activeCalories = listOf("active calorie", "calories burned", "calorie burn", "exercise calorie", "active energy", "exercise energy", "energy expenditure")
+            .any(normalized::contains)
+        val hydrationVolume = listOf("water intake", "water consumed", "water consumption", "fluid intake", "fluid consumed", "fluid consumption", "hydration")
+            .any(normalized::contains)
         val type = when {
             ("glucose" in normalized || "blood sugar" in normalized) && unit.equals("mg/dl", true) -> HealthMetricType.BLOOD_GLUCOSE
-            "blood pressure" in normalized && unit.contains("mmhg", true) && secondaryValue != null -> HealthMetricType.BLOOD_PRESSURE
-            ("heart rate" in normalized || "pulse" in normalized) && (unit.contains("bpm", true) || unit.contains("min", true)) -> HealthMetricType.HEART_RATE
+            ("blood pressure" in normalized || "systolic" in normalized || "diastolic" in normalized) && unit.contains("mmhg", true) && secondaryValue != null -> HealthMetricType.BLOOD_PRESSURE
+            ("heart rate" in normalized || "pulse" in normalized) && (normalizedUnit.contains("bpm") || normalizedUnit.contains("/min") || normalizedUnit.contains("beats/min")) -> HealthMetricType.HEART_RATE
             "weight" in normalized && unit.equals("kg", true) -> HealthMetricType.WEIGHT
+            ("oxygen saturation" in normalized || "spo2" in normalized || "o2 saturation" in normalized || "peripheral oxygen saturation" in normalized) && normalizedUnit in setOf("%", "percent", "percentage") -> HealthMetricType.SPO2
+            ("temperature" in normalized || "body temp" in normalized) && normalizedUnit in setOf("°c", "c", "celsius", "°f", "f", "fahrenheit") -> HealthMetricType.BODY_TEMP
+            activeCalories && normalizedUnit in setOf("kcal", "kcal/day", "kcalories", "kilocalorie", "kilocalories", "calorie", "calories", "cal", "cal/day", "kj", "kj/day") -> HealthMetricType.CALORIES
+            hydrationVolume && normalizedUnit in setOf("ml", "ml/day", "mlperday", "milliliter", "milliliters", "millilitre", "millilitres", "l", "l/day", "liter", "liters", "litre", "litres", "floz", "floz/day", "fluidoz", "fluidoz/day", "fluidounce", "fluidounces", "cup", "cups") -> HealthMetricType.HYDRATION
             else -> return null
         }
         if (!value.isFinite() || secondaryValue?.isFinite() == false) return null
+        val normalizedValue = when {
+            type == HealthMetricType.BODY_TEMP && normalizedUnit in setOf("°f", "f", "fahrenheit") -> (value - 32.0) * 5.0 / 9.0
+            type == HealthMetricType.CALORIES && normalizedUnit in setOf("kj", "kj/day") -> value / 4.184
+            type == HealthMetricType.HYDRATION && normalizedUnit in setOf("l", "l/day", "liter", "liters", "litre", "litres") -> value * 1000.0
+            type == HealthMetricType.HYDRATION && normalizedUnit in setOf("floz", "floz/day", "fluidoz", "fluidoz/day", "fluidounce", "fluidounces") -> value * 29.5735
+            type == HealthMetricType.HYDRATION && normalizedUnit in setOf("cup", "cups") -> value * 236.588
+            else -> value
+        }
+        val recordNote = if (dateWasProvided) {
+            "Reviewed result from $documentId · report date ${displayDate}"
+        } else {
+            "Reviewed result from $documentId · report date not provided; displayed by saved date ${displayDate}"
+        }
         return HealthRecord(
             id = "document_${documentId}_$index",
             type = type,
-            value = value,
+            value = normalizedValue,
             secondaryValue = secondaryValue,
-            unit = unit,
+            unit = type.unit,
             timestamp = timestamp,
             source = DataSource.DOCUMENT_EXTRACTION,
-            note = "Reviewed result from $documentId"
+            note = recordNote
         )
+    }
+
+    private fun parseReportDate(raw: String): LocalDate? {
+        val value = raw.trim()
+        runCatching { LocalDate.parse(value) }.getOrNull()?.let { return it }
+        val formats = listOf(
+            "d/M/uuuu", "dd/MM/uuuu", "M/d/uuuu", "MM/dd/uuuu",
+            "d/M/uu", "dd/MM/uu", "M/d/uu", "MM/dd/uu",
+            "d-M-uuuu", "dd-MM-uuuu", "d-MMM-uuuu", "d-MMMM-uuuu",
+            "uuuu/M/d", "uuuu-MM-dd", "d MMM uuuu", "d MMMM uuuu",
+            "MMM d, uuuu", "MMMM d, uuuu"
+        )
+        return formats.firstNotNullOfOrNull { pattern ->
+            runCatching {
+                LocalDate.parse(value, java.time.format.DateTimeFormatter.ofPattern(pattern, Locale.ENGLISH))
+            }.getOrNull()
+        }
     }
 
     // Emergency Contacts

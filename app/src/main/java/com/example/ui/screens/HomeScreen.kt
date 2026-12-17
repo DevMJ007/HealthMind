@@ -31,6 +31,9 @@ import com.example.ui.HealthMindViewModel
 import com.example.ui.components.*
 import com.example.ui.theme.*
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.*
 
 @Composable
@@ -58,9 +61,14 @@ fun HomeScreen(
     val latestSteps = uiState.records
         .filter { it.type == HealthMetricType.STEPS && it.source != DataSource.DOCUMENT_EXTRACTION }
         .maxByOrNull { it.timestamp }
-    val latestSleep = uiState.records.filter { it.type == HealthMetricType.SLEEP }.maxByOrNull { it.timestamp }
     val latestHeartRate = uiState.records.filter { it.type == HealthMetricType.HEART_RATE }.maxByOrNull { it.timestamp }
     val latestWeight = uiState.records.filter { it.type == HealthMetricType.WEIGHT }.maxByOrNull { it.timestamp }
+    val localZone = ZoneId.systemDefault()
+    val today = LocalDate.now(localZone)
+    val todaysActiveCalories = uiState.records.asSequence()
+        .filter { it.type == HealthMetricType.CALORIES && it.value.isFinite() && it.value >= 0.0 }
+        .filter { Instant.ofEpochMilli(it.timestamp).atZone(localZone).toLocalDate() == today }
+        .sumOf { it.value }
 
     Box(
         modifier = modifier
@@ -229,7 +237,7 @@ fun HomeScreen(
                         }
                     }
 
-                    // Row 1: Steps & Sleep
+                    // Row 1: Steps & Active Calories
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -265,19 +273,23 @@ fun HomeScreen(
                             modifier = Modifier.weight(1f)
                         )
 
-                        // Sleep Card
-                        val sleepVal = latestSleep?.value?.let { "${it.toInt()}h ${((it % 1) * 60).toInt()}m" } ?: "No data"
-                        val sleepPill = statusPill(HealthMetricType.SLEEP)
+                        val caloriesVal = if (todaysActiveCalories > 0.0) {
+                            "${String.format(Locale.getDefault(), "%,.0f", todaysActiveCalories)} kcal"
+                        } else "No data"
+                        val caloriesPill = statusPill(HealthMetricType.CALORIES)
                         DashboardOverviewCard(
-                            title = "Sleep",
-                            valueText = sleepVal,
-                            icon = Icons.Default.Bedtime,
-                            iconTint = CategoryPurple,
-                            iconBg = CategoryPurpleBg,
-                            subtitleText = if (latestSleep == null) "No sleep recorded" else null,
-                            statusPillText = sleepPill?.first,
-                            statusPillColor = sleepPill?.second ?: HealthSuccess,
-                            onClick = { onNavigateToCategory("Sleep") },
+                            title = "Calories",
+                            valueText = caloriesVal,
+                            icon = Icons.Default.LocalFireDepartment,
+                            iconTint = CategoryOrange,
+                            iconBg = CategoryOrangeBg,
+                            subtitleText = when {
+                                todaysActiveCalories > 0.0 -> "Active calories today"
+                                else -> "From Health Connect"
+                            },
+                            statusPillText = caloriesPill?.first,
+                            statusPillColor = caloriesPill?.second ?: HealthSuccess,
+                            onClick = { onNavigateToCategory("Calories") },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -414,7 +426,10 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Box(
                                 modifier = Modifier
                                     .size(8.dp)

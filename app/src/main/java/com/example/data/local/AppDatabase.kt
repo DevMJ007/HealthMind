@@ -32,6 +32,9 @@ interface HealthRecordDao {
     @Query("SELECT * FROM health_records WHERE userId = :userId AND type = :type AND source = :source AND timestamp >= :sinceTimestamp ORDER BY timestamp ASC")
     suspend fun getRecordsForTypeSourceSince(type: String, source: String, sinceTimestamp: Long, userId: String): List<HealthRecordEntity>
 
+    @Query("SELECT * FROM health_records WHERE userId = :userId AND id IN (:ids)")
+    suspend fun getRecordsByIds(ids: List<String>, userId: String): List<HealthRecordEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertRecord(record: HealthRecordEntity)
 
@@ -88,6 +91,12 @@ interface SosHistoryDao {
 interface HealthDocumentDao {
     @Query("SELECT * FROM health_documents WHERE userId = :userId ORDER BY uploadTimestamp DESC")
     fun getDocuments(userId: String): Flow<List<HealthDocumentEntity>>
+
+    @Query("SELECT * FROM health_documents WHERE userId = :userId AND reviewStatus = 'verified' ORDER BY uploadTimestamp DESC")
+    suspend fun getVerifiedDocuments(userId: String): List<HealthDocumentEntity>
+
+    @Query("SELECT * FROM health_documents WHERE userId = :userId AND id = :documentId LIMIT 1")
+    suspend fun getDocument(userId: String, documentId: String): HealthDocumentEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertDocument(doc: HealthDocumentEntity)
