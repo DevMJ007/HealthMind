@@ -37,7 +37,8 @@ enum class HealthMetricType(
     BLOOD_PRESSURE("Blood Pressure", "mmHg", 120.0, HealthCategory.VITALS, true, "mmHg"),
     BLOOD_GLUCOSE("Blood Glucose", "mg/dL", 95.0, HealthCategory.VITALS),
     WEIGHT("Body Weight", "kg", 68.0, HealthCategory.BODY),
-    CALORIES("Active Calories", "kcal", 450.0, HealthCategory.ACTIVITY),
+    // Health Connect stores active energy in kcal; show it in the usual food Calorie (Cal) scale.
+    CALORIES("Active Calories", "Cal", 450.0, HealthCategory.ACTIVITY),
     BODY_TEMP("Body Temperature", "°C", 36.6, HealthCategory.VITALS),
     RESPIRATORY_RATE("Respiratory Rate", "br/min", 16.0, HealthCategory.VITALS),
     HYDRATION("Hydration", "mL", 2200.0, HealthCategory.LIFESTYLE)

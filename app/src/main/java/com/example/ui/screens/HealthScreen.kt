@@ -84,15 +84,15 @@ fun HealthScreen(
         }
     }
     val dailyMetricValues = remember(recordsForActive, activeMetric, localZone) {
-        if (activeMetric == HealthMetricType.STEPS) {
-            dailyStepTotalsByDate(recordsForActive, localZone).mapValues { it.value.toDouble() }
-        } else {
+        when (activeMetric) {
+            HealthMetricType.STEPS -> dailyStepTotalsByDate(recordsForActive, localZone).mapValues { it.value.toDouble() }
+            HealthMetricType.CALORIES -> dailyActiveCaloriesByDate(recordsForActive, localZone)
+            else ->
             recordsForActive.groupBy {
                 Instant.ofEpochMilli(it.timestamp).atZone(localZone).toLocalDate()
             }.mapValues { (_, sameDay) ->
                 when (activeMetric) {
                     HealthMetricType.SLEEP,
-                    HealthMetricType.CALORIES,
                     HealthMetricType.HYDRATION -> sameDay.sumOf { it.value }
                     else -> sameDay.map { it.value }.average()
                 }
@@ -276,8 +276,20 @@ fun HealthScreen(
                                 )
                                 if (latestDataEntry != null) {
                                     val dateFmt = java.time.format.DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())
+                                    val isDailyStepAggregate = activeMetric == HealthMetricType.STEPS &&
+                                        latestRecord?.source == DataSource.HEALTH_CONNECT &&
+                                        latestRecord.note?.contains("daily aggregate", ignoreCase = true) == true
+                                    val stepSyncTime = if (isDailyStepAggregate && latestDataEntry.key == today) {
+                                        uiState.syncState.lastSyncTime?.let {
+                                            SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(it))
+                                        }
+                                    } else null
                                     Text(
-                                        text = "Latest data · ${latestDataEntry.key.format(dateFmt)}",
+                                        text = when {
+                                            stepSyncTime != null -> "Latest data · ${latestDataEntry.key.format(dateFmt)} · synced $stepSyncTime"
+                                            isDailyStepAggregate -> "Daily total · ${latestDataEntry.key.format(dateFmt)}"
+                                            else -> "Latest data · ${latestDataEntry.key.format(dateFmt)}"
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = TextSecondary
                                     )

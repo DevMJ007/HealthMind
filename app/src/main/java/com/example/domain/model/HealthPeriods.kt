@@ -106,3 +106,47 @@ fun dailyStepTotalsByDate(
                 .orEmpty()
             authoritative.sumOf { it.value.toLong() }
         }
+
+/**
+ * Active calories are daily totals, not additive log entries. A manual entry is the user's
+ * corrected total for that date, so it takes precedence over synced or extracted totals.
+ */
+fun dailyActiveCaloriesByDate(
+    records: List<HealthRecord>,
+    zone: ZoneId = ZoneId.systemDefault()
+): Map<LocalDate, Double> = records.asSequence()
+    .filter { it.type == HealthMetricType.CALORIES }
+    .filter { it.value.isFinite() && it.value >= 0.0 }
+    .groupBy { Instant.ofEpochMilli(it.timestamp).atZone(zone).toLocalDate() }
+    .mapValues { (_, dayRecords) ->
+        val manualEntry = dayRecords
+            .filter { it.source == DataSource.MANUAL_ENTRY }
+            .maxByOrNull { it.timestamp }
+        if (manualEntry != null) {
+            manualEntry.value
+        } else {
+            val healthConnect = dayRecords.filter { it.source == DataSource.HEALTH_CONNECT }
+            if (healthConnect.isNotEmpty()) {
+                healthConnect.sumOf { it.value }
+            } else {
+                dayRecords.maxByOrNull { it.timestamp }?.value ?: 0.0
+            }
+        }
+    }
+
+/** Keeps only the newest manual calorie total visible for each local calendar day. */
+fun latestDailyManualCalories(
+    records: List<HealthRecord>,
+    zone: ZoneId = ZoneId.systemDefault()
+): List<HealthRecord> {
+    val latestIds = records.asSequence()
+        .filter { it.type == HealthMetricType.CALORIES && it.source == DataSource.MANUAL_ENTRY }
+        .groupBy { Instant.ofEpochMilli(it.timestamp).atZone(zone).toLocalDate() }
+        .values
+        .mapNotNull { dayRecords -> dayRecords.maxWithOrNull(compareBy<HealthRecord> { it.timestamp }.thenBy { it.id })?.id }
+        .toSet()
+
+    return records.filter {
+        it.type != HealthMetricType.CALORIES || it.source != DataSource.MANUAL_ENTRY || it.id in latestIds
+    }
+}

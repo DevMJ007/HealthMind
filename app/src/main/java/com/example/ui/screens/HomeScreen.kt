@@ -65,10 +65,7 @@ fun HomeScreen(
     val latestWeight = uiState.records.filter { it.type == HealthMetricType.WEIGHT }.maxByOrNull { it.timestamp }
     val localZone = ZoneId.systemDefault()
     val today = LocalDate.now(localZone)
-    val todaysActiveCalories = uiState.records.asSequence()
-        .filter { it.type == HealthMetricType.CALORIES && it.value.isFinite() && it.value >= 0.0 }
-        .filter { Instant.ofEpochMilli(it.timestamp).atZone(localZone).toLocalDate() == today }
-        .sumOf { it.value }
+    val todaysActiveCalories = dailyActiveCaloriesByDate(uiState.records, localZone)[today] ?: 0.0
 
     Box(
         modifier = modifier
@@ -274,7 +271,7 @@ fun HomeScreen(
                         )
 
                         val caloriesVal = if (todaysActiveCalories > 0.0) {
-                            "${String.format(Locale.getDefault(), "%,.0f", todaysActiveCalories)} kcal"
+                            "${String.format(Locale.getDefault(), "%,.0f", todaysActiveCalories)} Cal"
                         } else "No data"
                         val caloriesPill = statusPill(HealthMetricType.CALORIES)
                         DashboardOverviewCard(
@@ -563,17 +560,31 @@ fun HomeScreen(
                                     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                                     color = TextPrimary
                                 )
+                                val recordDate = Instant.ofEpochMilli(rec.timestamp).atZone(localZone).toLocalDate()
+                                val isDailyStepAggregate = rec.type == HealthMetricType.STEPS &&
+                                    rec.source == DataSource.HEALTH_CONNECT &&
+                                    rec.note?.contains("daily aggregate", ignoreCase = true) == true
+                                val timestampLabel = when {
+                                    isDailyStepAggregate && recordDate == today && uiState.syncState.lastSyncTime != null -> {
+                                        val syncedAt = SimpleDateFormat("h:mm a", Locale.getDefault())
+                                            .format(Date(uiState.syncState.lastSyncTime!!))
+                                        "Daily total · synced $syncedAt · ${SimpleDateFormat("MMM d", Locale.getDefault()).format(Date(rec.timestamp))}"
+                                    }
+                                    isDailyStepAggregate -> "Daily total · ${SimpleDateFormat("MMM d", Locale.getDefault()).format(Date(rec.timestamp))}"
+                                    else -> timeFormat.format(Date(rec.timestamp))
+                                }
                                 Text(
-                                    text = timeFormat.format(Date(rec.timestamp)),
+                                    text = timestampLabel,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = TextSecondary
                                 )
                             }
                             Column(horizontalAlignment = Alignment.End) {
+                                val displayUnit = if (rec.type == HealthMetricType.CALORIES) "Cal" else rec.unit
                                 val valueStr = if (rec.type.hasSecondaryValue && rec.secondaryValue != null) {
-                                    "${rec.value.toInt()}/${rec.secondaryValue.toInt()} ${rec.unit}"
+                                    "${rec.value.toInt()}/${rec.secondaryValue.toInt()} $displayUnit"
                                 } else {
-                                    "${if (rec.value % 1.0 == 0.0) rec.value.toInt() else String.format(Locale.US, "%.1f", rec.value)} ${rec.unit}"
+                                    "${if (rec.value % 1.0 == 0.0) rec.value.toInt() else String.format(Locale.US, "%.1f", rec.value)} $displayUnit"
                                 }
                                 Text(
                                     text = valueStr,

@@ -81,7 +81,7 @@ class HealthRepository(private val context: Context) {
     val recordsFlow: Flow<List<HealthRecord>> = activeUserId.flatMapLatest { uid ->
         recordDao.getAllRecords(uid)
     }.map { entities ->
-        entities.map { it.toDomain() }
+        latestDailyManualCalories(entities.map { it.toDomain() })
     }
 
     val contactsFlow: Flow<List<EmergencyContact>> = activeUserId.flatMapLatest { uid ->
@@ -136,6 +136,34 @@ class HealthRepository(private val context: Context) {
         recordDao.insertRecord(record.toEntity(uid))
         if (uid.isNotEmpty()) {
             firestoreSync.syncHealthRecord(record, uid)
+        }
+    }
+
+    /** Replaces a same-day manual daily total, such as active calories, instead of adding it. */
+    suspend fun replaceManualDailyRecord(record: HealthRecord) = withContext(Dispatchers.IO) {
+        require(record.source == DataSource.MANUAL_ENTRY) { "Only manual records can be replaced." }
+
+        val uid = currentUserId()
+        val zone = ZoneId.systemDefault()
+        val day = java.time.Instant.ofEpochMilli(record.timestamp).atZone(zone).toLocalDate()
+        val startTimestamp = day.atStartOfDay(zone).toInstant().toEpochMilli()
+        val endExclusiveTimestamp = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+
+        db.withTransaction {
+            recordDao.deleteRecordsForTypeSourceInRange(
+                type = record.type.name,
+                source = DataSource.MANUAL_ENTRY.name,
+                startTimestamp = startTimestamp,
+                endExclusiveTimestamp = endExclusiveTimestamp,
+                userId = uid
+            )
+            recordDao.insertRecord(record.toEntity(uid))
+        }
+
+        if (uid.isNotEmpty()) {
+            cloudWriteScope.launch {
+                firestoreSync.replaceManualDailyRecord(record, startTimestamp, endExclusiveTimestamp, uid)
+            }
         }
     }
 
@@ -466,15 +494,14 @@ class HealthRepository(private val context: Context) {
             }
             .toList()
 
-        val dailyValues = if (metricType == HealthMetricType.STEPS) {
-            dailyStepTotalsByDate(records, zone).mapValues { it.value.toDouble() }
-        } else {
+        val dailyValues = when (metricType) {
+            HealthMetricType.STEPS -> dailyStepTotalsByDate(records, zone).mapValues { it.value.toDouble() }
+            HealthMetricType.CALORIES -> dailyActiveCaloriesByDate(records, zone)
+            else ->
             records.groupBy { java.time.Instant.ofEpochMilli(it.timestamp).atZone(zone).toLocalDate() }
                 .mapValues { (_, sameDay) ->
                     when (metricType) {
-                        HealthMetricType.SLEEP,
-                        HealthMetricType.CALORIES,
-                        HealthMetricType.HYDRATION -> sameDay.sumOf { it.value }
+                        HealthMetricType.SLEEP, HealthMetricType.HYDRATION -> sameDay.sumOf { it.value }
                         else -> sameDay.map { it.value }.average()
                     }
                 }

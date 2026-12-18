@@ -234,6 +234,37 @@ class FirestoreSyncManager(private val context: Context) {
         }
     }
 
+    /** Deletes same-day manual values before storing the corrected daily total. */
+    suspend fun replaceManualDailyRecord(
+        record: HealthRecord,
+        startTimestamp: Long,
+        endExclusiveTimestamp: Long,
+        userId: String
+    ) {
+        if (userId.isBlank()) return
+        try {
+            val collection = firestore.collection("users").document(userId).collection("health_records")
+            val oldManualRecords = collection.whereEqualTo("type", record.type.name)
+                .get()
+                .await()
+                .documents
+                .filter { document ->
+                    document.getString("source") == DataSource.MANUAL_ENTRY.name &&
+                        (document.getLong("timestamp") ?: Long.MIN_VALUE) in startTimestamp until endExclusiveTimestamp &&
+                        document.id != record.id
+                }
+
+            oldManualRecords.chunked(400).forEach { chunk ->
+                val batch = firestore.batch()
+                chunk.forEach { batch.delete(it.reference) }
+                batch.commit().await()
+            }
+            collection.document(record.id).set(record.toFirestoreData(userId), SetOptions.merge()).await()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to replace manual daily record: ${e.message}")
+        }
+    }
+
     /**
      * Syncs a batch of health records to Firestore
      */

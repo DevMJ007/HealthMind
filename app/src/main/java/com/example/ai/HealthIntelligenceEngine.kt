@@ -382,8 +382,15 @@ ${extractedText?.let { "\nActual text extracted from the selected document:\n$it
             }
             lines += "Recorded step total for $periodLabel: $total steps."
         }
+        if (requestedTypes.contains(HealthMetricType.CALORIES)) {
+            dailyActiveCaloriesByDate(relevant.filter { it.type == HealthMetricType.CALORIES }, zone)
+                .toSortedMap()
+                .forEach { (date, value) ->
+                    lines += "Active calories: ${formatReportNumber(value)} ${HealthMetricType.CALORIES.unit}, recorded $date."
+                }
+        }
         relevant.forEach { record ->
-            if (record.type == HealthMetricType.STEPS) return@forEach
+            if (record.type == HealthMetricType.STEPS || record.type == HealthMetricType.CALORIES) return@forEach
             val date = Instant.ofEpochMilli(record.timestamp).atZone(zone).toLocalDate()
             lines += "${record.type.displayName}: ${record.value}${record.secondaryValue?.let { "/$it" }.orEmpty()} ${record.unit}, recorded $date."
         }
@@ -553,6 +560,29 @@ $promptData
                 jsonMetrics.put(json)
                 descriptions += "${type.displayName}: average ${formatStepNumber(values.average())} ${type.unit}/day across ${dailySteps.size} day(s), range ${formatStepNumber(values.minOrNull() ?: 0.0)}–${formatStepNumber(values.maxOrNull() ?: 0.0)}."
                 if (liveSteps != null) descriptions += "Today's step total is from $liveStepSource."
+                metricCount++
+                return@forEach
+            }
+
+            if (type == HealthMetricType.CALORIES) {
+                val dailyCalories = dailyActiveCaloriesByDate(typedRecords, zone)
+                if (dailyCalories.isEmpty()) return@forEach
+                val values = dailyCalories.values.toList()
+                val latestDate = dailyCalories.keys.maxOrNull() ?: return@forEach
+                val latestValue = dailyCalories[latestDate] ?: return@forEach
+                val json = JSONObject()
+                    .put("metric", type.displayName)
+                    .put("statistic", "daily total")
+                    .put("readings", dailyCalories.size)
+                    .put("days", dailyCalories.size)
+                    .put("average", values.average())
+                    .put("minimum", values.minOrNull())
+                    .put("maximum", values.maxOrNull())
+                    .put("latest", latestValue)
+                    .put("latestDate", latestDate.toString())
+                    .put("unit", type.unit)
+                jsonMetrics.put(json)
+                descriptions += "${type.displayName}: average ${formatReportNumber(values.average())} ${type.unit}/day across ${dailyCalories.size} day(s), range ${formatReportNumber(values.minOrNull() ?: 0.0)}–${formatReportNumber(values.maxOrNull() ?: 0.0)}; latest total ${formatReportNumber(latestValue)} ${type.unit} on $latestDate."
                 metricCount++
                 return@forEach
             }

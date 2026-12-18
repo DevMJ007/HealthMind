@@ -749,7 +749,7 @@ class HealthConnectBridge(private val context: Context) {
                     id = "hc_cal_day_${dayStart.toEpochMilli()}",
                     type = HealthMetricType.CALORIES,
                     value = calories,
-                    unit = "kcal",
+                    unit = HealthMetricType.CALORIES.unit,
                     timestamp = dayStart.toEpochMilli(),
                     source = DataSource.HEALTH_CONNECT,
                     note = "Health Connect daily active-calorie aggregate"

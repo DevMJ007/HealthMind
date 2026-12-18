@@ -28,6 +28,7 @@ import com.example.domain.model.HealthMetricType
 import com.example.domain.model.HealthPeriod
 import com.example.domain.model.HealthPeriods
 import com.example.domain.model.MetricStatus
+import com.example.domain.model.dailyActiveCaloriesByDate
 import com.example.domain.model.dailyStepTotalsByDate
 import com.example.domain.model.formatGoalProgressLabel
 import com.example.ui.HealthMindViewModel
@@ -230,7 +231,7 @@ fun ActivityDetailScreen(
                     )
                     MiniStatCard(
                         title = "Calories",
-                        value = latestCalories?.value?.toInt()?.let { "$it kcal" } ?: "No data",
+                        value = latestCalories?.value?.toInt()?.let { "$it Cal" } ?: "No data",
                         modifier = Modifier.weight(1f)
                     )
                     MiniStatCard(
@@ -969,10 +970,7 @@ fun NutritionHydrationScreen(
     val hydrationRecords = uiState.records.filter { it.type == HealthMetricType.HYDRATION }
     val localZone = ZoneId.systemDefault()
     val today = LocalDate.now(localZone)
-    val todaysCalories = calorieRecords.asSequence()
-        .filter { it.value.isFinite() && it.value >= 0.0 }
-        .filter { Instant.ofEpochMilli(it.timestamp).atZone(localZone).toLocalDate() == today }
-        .sumOf { it.value }
+    val todaysCalories = dailyActiveCaloriesByDate(calorieRecords, localZone)[today] ?: 0.0
     val hasTodaysCalories = todaysCalories > 0.0
     val latestHydration = hydrationRecords.maxByOrNull { it.timestamp }
 
@@ -1004,7 +1002,7 @@ fun NutritionHydrationScreen(
                             CircularGoalProgress(
                                 progress = (todaysCalories / calorieGoal).coerceIn(0.0, 1.0).toFloat(),
                                 primaryText = String.format(Locale.US, "%,.0f", todaysCalories),
-                                secondaryText = "of ${String.format(Locale.US, "%,.0f", calorieGoal)} kcal",
+                                secondaryText = "of ${String.format(Locale.US, "%,.0f", calorieGoal)} Cal",
                                 subText = "Active calories today",
                                 progressColor = CategoryGreen,
                                 trackColor = CategoryGreenBg,

@@ -50,6 +50,15 @@ interface HealthRecordDao {
     @Query("DELETE FROM health_records WHERE userId = :userId AND type = :type AND source = :source AND timestamp >= :sinceTimestamp")
     suspend fun deleteRecordsForTypeSourceSince(type: String, source: String, sinceTimestamp: Long, userId: String)
 
+    @Query("DELETE FROM health_records WHERE userId = :userId AND type = :type AND source = :source AND timestamp >= :startTimestamp AND timestamp < :endExclusiveTimestamp")
+    suspend fun deleteRecordsForTypeSourceInRange(
+        type: String,
+        source: String,
+        startTimestamp: Long,
+        endExclusiveTimestamp: Long,
+        userId: String
+    )
+
     @Query("DELETE FROM health_records WHERE userId = :userId")
     suspend fun clearAll(userId: String)
 }

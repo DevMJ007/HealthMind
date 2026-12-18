@@ -844,8 +844,7 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
         note: String? = null
     ) {
         viewModelScope.launch {
-            repository.addRecord(
-                HealthRecord(
+            val record = HealthRecord(
                     id = UUID.randomUUID().toString(),
                     type = type,
                     value = value,
@@ -855,7 +854,11 @@ class HealthMindViewModel(application: Application) : AndroidViewModel(applicati
                     source = DataSource.MANUAL_ENTRY,
                     note = note
                 )
-            )
+            if (type == HealthMetricType.CALORIES) {
+                repository.replaceManualDailyRecord(record)
+            } else {
+                repository.addRecord(record)
+            }
             _uiState.update {
                 it.copy(
                     isManualEntryOpen = false,
